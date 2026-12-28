@@ -1,7 +1,11 @@
-// buc.cpp - computes the iceberg cube with the BUC algorithm. Works also when
-// the fact table and the results do not fit in memory.
+// buc.cpp - computes the iceberg cube with the BUC algorithm, using several
+// threads. Works also when the fact table and the results do not fit in memory.
 //
-// Usage: ./buc factfile minsup outdir [memoryMB] [maxRows]
+// Compile: make             uses one thread per processor core
+//          make nothreads   uses one thread
+//
+// Usage: ./buc [-t threads] factfile minsup outdir [memoryMB] [maxRows]
+//   threads   how many threads to use, whichever way it was compiled
 //   outdir    the folder for the views, or - to count the results only
 //   memoryMB  the most memory to use (default: half of the computer's memory)
 //   maxRows   the most rows to keep in memory at once. Only for tests: it makes
@@ -10,6 +14,7 @@
 // Output: one binary file per view in outdir (none, A, B, AB, ...).
 // Each record is: the view's dimension values (2 bytes each, in letter order),
 // then the count (4 bytes), then the sum (8 bytes). ./printview shows it as text.
+// With more than one thread the order of the records differs from run to run.
 //
 // If the table does not fit, temporary files go to a folder buc_tmp_XXXXXX in
 // the current folder. It is deleted at the end.
@@ -18,15 +23,21 @@
 // (Beyer and Ramakrishnan, SIGMOD 1999).
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <queue>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -35,9 +46,24 @@ const int MAX_BUFFER = 16 * 1024;          // most bytes collected per view
 const int MAX_BLOCK_ROWS = 64 * 1024;      // most rows in one block on disk
 const int64_t MB = 1024 * 1024;
 const int64_t PROGRAM_MEMORY = 4 * MB;     // roughly, the program and its libraries
+const int FILE_LOCKS = 256;                // locks that the views' files share
+
+// A thread gives work away only if it is at least this much, counted as rows
+// times views. For less, handing it over costs more than doing it. test.sh
+// compiles with -DMIN_SHARED_WORK=0, so that even tiny tables are shared.
+#ifndef MIN_SHARED_WORK
+#define MIN_SHARED_WORK 1000000
+#endif
+
+// How many threads to use without -t. 0 means one per processor core.
+// "make nothreads" compiles with -DDEFAULT_THREADS=1.
+#ifndef DEFAULT_THREADS
+#define DEFAULT_THREADS 0
+#endif
 
 // ---------------------------------------------------------------------------
-// Shared data. It is filled in before BUC starts and only read after that.
+// Shared data. It is filled in before the threads start and only read after
+// that, so the threads can use it without locks.
 // Dimensions are always numbered by their letter: 0 = A, 1 = B, 2 = C, ...
 // ---------------------------------------------------------------------------
 int D;                           // number of dimensions
@@ -48,6 +74,7 @@ bool writeFiles;                 // false when outdir is "-"
 std::string outDir;
 int64_t memoryLimit;             // bytes
 int64_t maxRowsForTests = 0;     // 0 means no such limit
+int numThreads;
 int bufferSize;                  // bytes collected per view before writing
 
 // A table, or a piece of one, in memory.
@@ -59,8 +86,8 @@ struct Table {
 };
 
 // ---------------------------------------------------------------------------
-// Data that changes while BUC runs. It is in a struct, and not global, so that
-// later each thread can have its own Worker.
+// Data that changes while BUC runs. Each thread has its own Worker, so no thread
+// can disturb the values or the counters of another.
 // ---------------------------------------------------------------------------
 struct Buffer {
     std::vector<char> bytes;     // empty until the view gets its first record
@@ -72,6 +99,7 @@ struct Worker {
     std::vector<std::vector<uint32_t>> counts;   // counts[d][v]: rows with value v
     std::vector<uint32_t> position;              // used only inside countingSort
     uint32_t *temp = NULL;                       // used only inside countingSort
+    std::shared_ptr<const Table> table;          // the table it is working on
     std::vector<Buffer> buffers;                 // one for each view
     long long written = 0;                       // result tuples so far
 };
@@ -79,47 +107,76 @@ struct Worker {
 // ---------------------------------------------------------------------------
 // Dividing the memory
 //
-//   memoryLimit = the program + one output buffer per view + counters
-//                 + tableMemory()
+//   memoryLimit = the program + tableMemory()
+//                 + for each thread: one output buffer per view + counters
 //
-// tableMemory() is what is left for rows. An eighth of it is for the block that
-// is being read from disk, and the rest is for the rows.
+// tableMemory() is what is left for rows. If the table fits in it, all threads
+// share the one table. If not, each thread gets an equal part, threadMemory(),
+// and works on its own piece of the table.
 // ---------------------------------------------------------------------------
 
-// The output buffers get at most a quarter of the memory. There are 2^D of
-// them, so they must become smaller when D is large.
-void chooseBufferSize() {
-    int64_t size = memoryLimit / 4 / (1 << D);
-    int64_t largestRecord = 2 * D + 4 + 8;
-    size = std::min(size, (int64_t)MAX_BUFFER);
-    bufferSize = (int)std::max(size, largestRecord);
-}
-
-int64_t tableMemory() {
-    int64_t fixed = PROGRAM_MEMORY;
+// What the buffers and the counters of all threads take, plus the program.
+int64_t fixedMemory() {
+    int64_t perThread = 0;
     if (writeFiles) {
         // 16 is what malloc itself needs for each buffer.
-        fixed += (int64_t)(1 << D) * (bufferSize + (int64_t)sizeof(Buffer) + 16);
+        perThread += (int64_t)(1 << D) * (bufferSize + (int64_t)sizeof(Buffer) + 16);
     }
     int largest = 0;
     for (int c : card) {
-        fixed += 4 * (int64_t)c;             // Worker.counts
+        perThread += 4 * (int64_t)c;         // Worker.counts
         largest = std::max(largest, c);
     }
-    fixed += 4 * (int64_t)largest;           // Worker.position
-    if (memoryLimit < fixed + MB) {
-        fprintf(stderr, "Error: this table needs a memory limit of at least %lld MB\n",
-                (long long)(fixed / MB + 2));
-        exit(1);
-    }
-    return memoryLimit - fixed;
+    perThread += 4 * (int64_t)largest;       // Worker.position
+    return PROGRAM_MEMORY + numThreads * perThread;
 }
 
-// How many rows with this many dimensions we can process in memory.
+int64_t tableMemory() {
+    return memoryLimit - fixedMemory();
+}
+
+int64_t threadMemory() {
+    return tableMemory() / numThreads;
+}
+
+// Chooses bufferSize. The output buffers get at most a quarter of the memory.
+// There are 2^D of them in each thread, so they must become smaller when D or
+// the number of threads is large. If there is not even 1 MB for each thread's
+// rows, it uses fewer threads.
+void divideMemory() {
+    while (true) {
+        int64_t size = memoryLimit / 4 / (1 << D) / numThreads;
+        int64_t largestRecord = 2 * D + 4 + 8;
+        size = std::min(size, (int64_t)MAX_BUFFER);
+        bufferSize = (int)std::max(size, largestRecord);
+        if (threadMemory() >= MB) {
+            return;
+        }
+        if (numThreads == 1) {
+            fprintf(stderr, "Error: this table needs a memory limit of at least %lld MB\n",
+                    (long long)(fixedMemory() / MB + 2));
+            exit(1);
+        }
+        numThreads--;
+    }
+}
+
+// How many rows with this many dimensions one thread can process on its own.
 // Each needs 2 bytes per dimension, 4 for the measure, and 4 + 4 for its row
-// number in "rows" and in "temp".
+// number in "rows" and in "temp". An eighth of the memory is for the block that
+// is being read from disk.
 int64_t rowsThatFit(int width) {
-    int64_t rows = tableMemory() / 8 * 7 / (2 * width + 12);
+    int64_t rows = threadMemory() / 8 * 7 / (2 * width + 12);
+    if (maxRowsForTests > 0) {
+        rows = std::min(rows, maxRowsForTests);
+    }
+    return rows;
+}
+
+// How many rows the fact table can have for all threads to share it in memory.
+// The values are there once, but each thread may need its own row numbers.
+int64_t rowsToShare() {
+    int64_t rows = tableMemory() / 8 * 7 / (2 * D + 4 + 8 * (int64_t)numThreads);
     if (maxRowsForTests > 0) {
         rows = std::min(rows, maxRowsForTests);
     }
@@ -130,7 +187,7 @@ int64_t rowsThatFit(int width) {
 // this many files are being written at the same time.
 uint32_t chooseBlockRows(int width, int64_t files) {
     int64_t rowBytes = 2 * width + 4;
-    int64_t rows = std::min(tableMemory() / 8, tableMemory() / 2 / files) / rowBytes;
+    int64_t rows = std::min(threadMemory() / 8, threadMemory() / 2 / files) / rowBytes;
     rows = std::min(rows, (int64_t)MAX_BLOCK_ROWS);
     rows = std::min(rows, rowsThatFit(width));
     return (uint32_t)std::max(rows, (int64_t)1);
@@ -152,10 +209,11 @@ struct DiskTable {
     int64_t sum = 0;             // of all the measures
 };
 
+std::mutex tempLock;             // protects tempDir and tempFiles
 std::string tempDir = "";        // empty until we need it
 int tempFiles = 0;               // how many we have created; they are named 0, 1, ...
-int64_t tempBytes = 0;           // how much we have written to them
-int splits = 0;                  // how many times we split a table
+std::atomic<int64_t> tempBytes{0};   // how much we have written to them
+std::atomic<int> splits{0};          // how many times we split a table
 
 // Runs when the program ends, also after an error.
 void deleteTempFiles() {
@@ -165,7 +223,21 @@ void deleteTempFiles() {
     rmdir(tempDir.c_str());
 }
 
+// Ends the program after an error in any thread. exit() is not safe while other
+// threads run, because it destroys the global variables they are using. _exit()
+// does not touch them, so here we delete the temporary files ourselves.
+void stopProgram() {
+    static std::mutex onlyOne;
+    onlyOne.lock();              // never unlocked: a second thread waits here
+    tempLock.lock();             // no new temporary files from now on
+    if (tempDir != "") {
+        deleteTempFiles();
+    }
+    _exit(1);
+}
+
 std::string newTempFile() {
+    std::lock_guard<std::mutex> guard(tempLock);
     if (tempDir == "") {
         char name[] = "buc_tmp_XXXXXX";      // mkdtemp replaces the X's
         if (mkdtemp(name) == NULL) {
@@ -201,7 +273,7 @@ void writeBlock(TableWriter &out) {
     FILE *f = fopen(name, "ab");
     if (f == NULL) {
         perror(name);
-        exit(1);
+        stopProgram();
     }
     size_t width = out.table.dims.size();
     size_t done = fwrite(out.measures.data(), 4, out.used, f);
@@ -210,7 +282,7 @@ void writeBlock(TableWriter &out) {
     }
     if (fclose(f) != 0 || done != out.used * (width + 1)) {
         fprintf(stderr, "Error: could not write all of %s (is the disk full?)\n", name);
-        exit(1);
+        stopProgram();
     }
     tempBytes += (int64_t)out.used * (2 * width + 4);
     out.used = 0;
@@ -273,7 +345,7 @@ void startReader(TableReader &in, const DiskTable &table,
     in.file = open(table.file.c_str(), O_RDONLY);
     if (in.file < 0) {
         perror(table.file.c_str());
-        exit(1);
+        stopProgram();
     }
 }
 
@@ -287,7 +359,7 @@ void readAt(int file, void *to, size_t bytes, int64_t offset) {
         }
         if (got <= 0) {
             fprintf(stderr, "Error: could not read a temporary file\n");
-            exit(1);
+            stopProgram();
         }
         p += got;
         bytes -= got;
@@ -387,8 +459,8 @@ bool readTable(const char *fileName, Table &table, DiskTable &disk) {
     if (D < 1 || D > 26) {
         badInput(fileName, "expected 1 to 26 dimensions and a measure");
     }
-    chooseBufferSize();
-    int64_t mostRows = rowsThatFit(D);
+    divideMemory();
+    int64_t mostRows = rowsToShare();
 
     // Reserve the space once, so that the vectors never have to grow: growing
     // needs the old and the new copy in memory together. A number and the space
@@ -459,7 +531,8 @@ bool readTable(const char *fileName, Table &table, DiskTable &disk) {
         card.push_back(largest[d] + 1);
     }
     // Now that card is known, the counters take some memory too. Check again.
-    if (!onDisk && rows > rowsThatFit(D)) {
+    divideMemory();
+    if (!onDisk && rows > rowsToShare()) {
         moveToDisk();
     }
     if (onDisk) {
@@ -502,19 +575,25 @@ void createFiles() {
     }
 }
 
+// While a thread adds to a view's file, it holds the lock of that view. Otherwise
+// two threads could mix their bytes in the same file. Views 0, 256, 512, ...
+// share a lock, which is still correct and avoids having 2^D locks.
+std::mutex fileLocks[FILE_LOCKS];
+
 // Adds a buffer's bytes to the end of its view's file and empties the buffer.
 // The file is open only during this call, so we never have 2^D files open.
 void flushBuffer(int view, Buffer &b) {
+    std::lock_guard<std::mutex> guard(fileLocks[view % FILE_LOCKS]);
     std::string name = viewFile(view);
     FILE *out = fopen(name.c_str(), "ab");
     if (out == NULL) {
         perror(name.c_str());
-        exit(1);
+        stopProgram();
     }
     size_t done = fwrite(b.bytes.data(), 1, b.used, out);
     if (fclose(out) != 0 || done != (size_t)b.used) {
         fprintf(stderr, "Error: could not write all of %s\n", name.c_str());
-        exit(1);
+        stopProgram();
     }
     b.used = 0;
 }
@@ -603,6 +682,143 @@ void comparisonSort(const Table &t, uint32_t *rows, uint32_t n, int d) {
 }
 
 // ---------------------------------------------------------------------------
+// Tasks: how the work is shared between the threads
+//
+// The tasks wait in one list. Each thread takes a task, does it, and takes the
+// next one. If the list is empty, the thread is idle. A thread that is working
+// notices this and gives away a part of its own work as a new task.
+//
+// Every task means the same thing: take some rows, and for each dimension from
+// order[from] to order[to - 1], partition them by it and continue below it. The
+// rows must contain all the rows of each group, or the counts would be wrong.
+// ---------------------------------------------------------------------------
+enum TaskKind {
+    SPLIT,     // a table on disk that is too big: split it by order[from]
+    LOAD,      // a table on disk that fits: load it and compute
+    COMPUTE    // some rows of a table that is already in memory
+};
+
+struct Task {
+    TaskKind kind;
+    int from, to;
+    int view;                                // the dimensions already fixed ...
+    std::vector<uint16_t> outputRec;         // ... and their values
+    double work;                             // estimate: rows times views
+    // shared_ptr is a pointer that counts how many copies of it exist. The last
+    // task to finish with a table frees it (and deletes its file, if on disk).
+    std::shared_ptr<const DiskTable> disk;   // for SPLIT and LOAD
+    std::shared_ptr<const Table> table;      // for COMPUTE
+    std::vector<uint32_t> rows;              // for COMPUTE: the row numbers
+};
+
+// The order in which tasks are taken: COMPUTE first, then LOAD, then SPLIT, so
+// that we finish what is in memory and on disk before we create more. Among the
+// same kind the largest goes first, so that no large one is left for the end.
+struct TaskOrder {
+    bool operator()(const Task *a, const Task *b) const {    // is b before a?
+        if (a->kind != b->kind) {
+            return a->kind < b->kind;
+        }
+        return a->work < b->work;
+    }
+};
+
+std::mutex taskLock;                 // protects the next three
+std::priority_queue<Task *, std::vector<Task *>, TaskOrder> waiting;
+int idle = 0;                        // threads that wait for a task
+int unfinished = 0;                  // tasks that are waiting or being done
+std::condition_variable taskChange;  // wakes the idle threads
+
+// Idle threads for which there is no task yet: idle - waiting.size(). It is
+// atomic, so that a working thread can check it often without taking the lock.
+std::atomic<int> threadsWithoutWork{0};
+std::atomic<int> partsGiven{0};      // how many times a thread gave work away
+
+// Rows times views, for the dimensions order[from] to order[to - 1]. There are
+// 2^(D - from) ways to continue from order[from] on, and 2^(D - to) of them use
+// none of these dimensions. Pruning makes the real work smaller.
+double estimateWork(int64_t rows, int from, int to) {
+    return (double)rows * ((1 << (D - from)) - (1 << (D - to)));
+}
+
+// Puts a task in the list. The caller holds taskLock.
+void addTaskLocked(Task *task) {
+    waiting.push(task);
+    unfinished++;
+    threadsWithoutWork = idle - (int)waiting.size();
+    taskChange.notify_one();
+}
+
+// Adds a task for a table on disk.
+void addDiskTask(Worker &w, TaskKind kind, std::shared_ptr<const DiskTable> disk,
+                 int from, int to, int view) {
+    Task *task = new Task();
+    task->kind = kind;
+    task->from = from;
+    task->to = to;
+    task->view = view;
+    task->outputRec = w.outputRec;
+    task->work = estimateWork(disk->rows, from, to);
+    task->disk = disk;
+    std::lock_guard<std::mutex> guard(taskLock);
+    addTaskLocked(task);
+}
+
+// Takes the next task. If there is none it waits, because a thread that is still
+// working may add one. Returns NULL when all the work is finished.
+Task *takeTask() {
+    std::unique_lock<std::mutex> guard(taskLock);
+    idle++;
+    threadsWithoutWork = idle - (int)waiting.size();
+    while (waiting.empty() && unfinished > 0) {
+        taskChange.wait(guard);      // unlocks, sleeps until notified, locks again
+    }
+    idle--;
+    Task *task = NULL;
+    if (!waiting.empty()) {
+        task = waiting.top();
+        waiting.pop();
+    }
+    threadsWithoutWork = idle - (int)waiting.size();
+    return task;
+}
+
+void finishTask(Task *task) {
+    delete task;
+    std::lock_guard<std::mutex> guard(taskLock);
+    unfinished--;
+    if (unfinished == 0) {
+        taskChange.notify_all();     // nothing more will come: wake everyone
+    }
+}
+
+// Gives n of our rows, for the dimensions order[from] to order[to - 1], to an
+// idle thread. Returns false if no thread is idle or the work is too small; then
+// we must do it ourselves. The row numbers are copied, so afterwards both
+// threads can reorder their own. The table itself is only read, so it is shared.
+bool giveAway(Worker &w, const uint32_t *rows, uint32_t n, int from, int to, int view) {
+    if (threadsWithoutWork <= 0 || estimateWork(n, from, to) < MIN_SHARED_WORK) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(taskLock);
+    if (threadsWithoutWork <= 0) {   // another thread was faster
+        return false;
+    }
+    Task *task = new Task();
+    task->kind = COMPUTE;
+    task->from = from;
+    task->to = to;
+    task->view = view;
+    task->outputRec = w.outputRec;
+    task->work = estimateWork(n, from, to);
+    task->table = w.table;
+    task->rows.assign(rows, rows + n);
+    addTaskLocked(task);
+    partsGiven++;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // The algorithm in memory (the paper calls this part BUC-Internal, 5.3)
 // ---------------------------------------------------------------------------
 
@@ -618,6 +834,33 @@ void writeAncestors(Worker &w, int64_t sum, int start, int view) {
 
 void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int view);
 
+// The rows are sorted by dimension d, and we have finished those before position
+// k. If a thread is idle, gives it about half of the rest, and returns how many
+// rows are still ours. A group is never cut in two: it goes to one side whole.
+uint32_t shareGroups(Worker &w, const Table &t, uint32_t *rows, uint32_t k,
+                     uint32_t n, int i, int view) {
+    if (threadsWithoutWork <= 0 || estimateWork(n - k, i, i + 1) < MIN_SHARED_WORK) {
+        return n;
+    }
+    int d = order[i];
+    // Start in the middle and go forward to where a group begins.
+    uint32_t cut = k + (n - k) / 2;
+    while (cut > k && cut < n && valueOf(t, rows[cut], d) == valueOf(t, rows[cut - 1], d)) {
+        cut++;
+    }
+    if (cut == n) {
+        // The last group covers the whole second half. Go back to its start.
+        cut--;
+        while (cut > k && valueOf(t, rows[cut], d) == valueOf(t, rows[cut - 1], d)) {
+            cut--;
+        }
+    }
+    if (cut > k && giveAway(w, rows + cut, n - cut, i, i + 1, view)) {
+        return cut;
+    }
+    return n;
+}
+
 // The body of Figure 5's loop (lines 5 to 14), for the one dimension order[i]:
 // partitions the rows by it and calls buc for each value that reaches minsup.
 void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
@@ -630,6 +873,7 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
         comparisonSort(t, rows, n, d);
         uint32_t k = 0;
         while (k < n) {
+            n = shareGroups(w, t, rows, k, n, i, view);
             uint16_t v = valueOf(t, rows[k], d);
             uint32_t c = 1;
             while (k + c < n && valueOf(t, rows[k + c], d) == v) {
@@ -643,9 +887,10 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
         }
     } else if (countingSort(w, t, rows, n, d)) {         // line 6
         uint32_t k = 0;                                  // line 7
-        for (int v = 0; v < card[d]; v++) {              // line 8
+        for (int v = 0; v < card[d] && k < n; v++) {     // line 8
             uint32_t c = w.counts[d][v];                 // line 9
             if (c > 0 && c >= minsup) {                  // line 10: the pruning
+                n = shareGroups(w, t, rows, k, n, i, view);
                 w.outputRec[d] = (uint16_t)v;            // line 11
                 buc(w, t, rows + k, c, i + 1, newView);  // line 12
             }
@@ -654,6 +899,19 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
     }
     // Line 16 (back to ALL) is not needed: newView is used only in here, and
     // the caller's "view" still does not contain d.
+}
+
+// Figure 5's loop (line 4) for the dimensions order[from] to order[to - 1]. If a
+// thread is idle, we keep only the first dimension and give away the others.
+// That is about half of the work: order[from] is in half of the views left.
+void partitionByEach(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
+                     int from, int to, int view) {
+    for (int i = from; i < to; i++) {
+        if (i + 1 < to && giveAway(w, rows, n, i + 1, to, view)) {
+            to = i + 1;
+        }
+        partitionAndRecurse(w, t, rows, n, i, view);
+    }
 }
 
 // BottomUpCube (Figure 5).
@@ -682,25 +940,25 @@ void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int v
     writeRecord(w, view, n, sum);
 
     // Line 4: add each remaining dimension in turn.
-    for (int i = start; i < D; i++) {
-        partitionAndRecurse(w, t, rows, n, i, view);
-    }
+    partitionByEach(w, t, rows, n, start, D, view);
 }
 
-// Partitions a whole table by order[from], then by order[from + 1], and so on
-// up to order[to - 1]. The tuple of "view" itself has already been written.
-void bucInMemory(Worker &w, const Table &t, int from, int to, int view) {
-    uint32_t n = (uint32_t)t.measures.size();
-    std::vector<uint32_t> rows(n);       // the row numbers 0, 1, ..., n - 1
-    std::vector<uint32_t> temp(n);
-    for (uint32_t r = 0; r < n; r++) {
+// Does a COMPUTE task, or a LOAD task after its table was loaded into w.table.
+// The tuple of "view" itself has already been written.
+void computeRows(Worker &w, std::vector<uint32_t> &rows, int from, int to, int view) {
+    std::vector<uint32_t> temp(rows.size());
+    w.temp = temp.data();
+    partitionByEach(w, *w.table, rows.data(), (uint32_t)rows.size(), from, to, view);
+    w.temp = NULL;
+}
+
+// The row numbers of a whole table: 0, 1, ..., n - 1.
+std::vector<uint32_t> allRows(const Table &t) {
+    std::vector<uint32_t> rows(t.measures.size());
+    for (uint32_t r = 0; r < rows.size(); r++) {
         rows[r] = r;
     }
-    w.temp = temp.data();
-    for (int i = from; i < to; i++) {
-        partitionAndRecurse(w, t, rows.data(), n, i, view);
-    }
-    w.temp = NULL;
+    return rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -846,39 +1104,51 @@ void aggregateLastDimension(Worker &w, const DiskTable &disk, int view) {
     }
 }
 
+// Makes a DiskTable that tasks can share. When the last one finishes with it,
+// its file is deleted.
+std::shared_ptr<const DiskTable> shareDiskTable(const DiskTable &disk) {
+    return std::shared_ptr<const DiskTable>(new DiskTable(disk), [](const DiskTable *p) {
+        remove(p->file.c_str());
+        delete p;
+    });
+}
+
 // The same job as buc, for a table on disk. "start" and "view" mean the same.
+// It only adds the tasks; the threads do them later, in any order.
 // The caller has already checked that the table has at least minsup rows.
-void bucOnDisk(Worker &w, const DiskTable &disk, int start, int view) {
+void bucOnDisk(Worker &w, const DiskTable &table, int start, int view) {
     // Lines 1 and 3. The sum was added up while the table was being written.
-    writeRecord(w, view, (uint32_t)disk.rows, disk.sum);
+    writeRecord(w, view, (uint32_t)table.rows, table.sum);
 
     // Line 4: add each remaining dimension in turn.
+    std::shared_ptr<const DiskTable> disk = shareDiskTable(table);
     for (int i = start; i < D; i++) {
-        // The dimensions before order[i] are finished, so we count only the
-        // rest. As soon as they fit, everything left is done in memory.
-        if (disk.rows <= rowsThatFit(D - i)) {
-            Table t = loadTable(disk, i);
-            bucInMemory(w, t, i, D, view);
+        // Other tasks do the dimensions before order[i], so we count only the
+        // rest. As soon as they fit, everything left is one task in memory.
+        if (disk->rows <= rowsThatFit(D - i)) {
+            addDiskTask(w, LOAD, disk, i, D, view);
             return;
         }
-        if (i == D - 1) {
-            aggregateLastDimension(w, disk, view);
-            return;
-        }
+        addDiskTask(w, SPLIT, disk, i, i + 1, view);
+    }
+}
 
-        std::vector<Piece> pieces = splitTable(disk, i);
-        for (const Piece &p : pieces) {
-            if (p.tooBig) {
-                // One value: fix it and split again by the next dimensions.
-                w.outputRec[order[i]] = p.value;
-                bucOnDisk(w, p.table, i + 1, view | (1 << order[i]));
-            } else {
-                // Only the views that start with order[i]. For the others we
-                // need all the rows of the table together, not just a piece.
-                Table t = loadTable(p.table, i);
-                bucInMemory(w, t, i, i + 1, view);
-            }
-            remove(p.table.file.c_str());
+// Does a SPLIT task: splits the table by order[i] and adds a task for each piece.
+void splitAndAddTasks(Worker &w, const DiskTable &disk, int i, int view) {
+    if (i == D - 1) {
+        aggregateLastDimension(w, disk, view);
+        return;
+    }
+    std::vector<Piece> pieces = splitTable(disk, i);
+    for (const Piece &p : pieces) {
+        if (p.tooBig) {
+            // One value: fix it and split again by the next dimensions.
+            w.outputRec[order[i]] = p.value;
+            bucOnDisk(w, p.table, i + 1, view | (1 << order[i]));
+        } else {
+            // Only the views that start with order[i]. For the others we
+            // need all the rows of the table together, not just a piece.
+            addDiskTask(w, LOAD, shareDiskTable(p.table), i, i + 1, view);
         }
     }
 }
@@ -910,6 +1180,75 @@ void prepareWorker(Worker &w) {
     }
 }
 
+// Does one task.
+void doTask(Worker &w, Task &task) {
+    w.outputRec = task.outputRec;
+    if (task.kind == SPLIT) {
+        splitAndAddTasks(w, *task.disk, task.from, task.view);
+    } else if (task.kind == LOAD) {
+        w.table = std::make_shared<const Table>(loadTable(*task.disk, task.from));
+        task.disk = NULL;        // we do not need the file any more
+        std::vector<uint32_t> rows = allRows(*w.table);
+        computeRows(w, rows, task.from, task.to, task.view);
+    } else {
+        w.table = std::move(task.table);     // move: the task lets go of it
+        computeRows(w, task.rows, task.from, task.to, task.view);
+    }
+    w.table = NULL;              // if no other thread uses the table, frees it
+}
+
+// Writes what is left in a worker's buffers.
+void flushAll(Worker &w) {
+    for (size_t view = 0; view < w.buffers.size(); view++) {
+        if (w.buffers[view].used > 0) {
+            flushBuffer((int)view, w.buffers[view]);
+        }
+    }
+}
+
+std::atomic<long long> totalWritten{0};      // result tuples of all threads
+
+// What each thread runs, from its start to its end.
+void runThread() {
+    Worker w;
+    prepareWorker(w);
+    Task *task;
+    while ((task = takeTask()) != NULL) {
+        doTask(w, *task);
+        finishTask(task);
+    }
+    flushAll(w);
+    totalWritten += w.written;
+}
+
+// Writes the tuple of "none" and adds the first tasks. The threads have not
+// started yet, so this uses a worker of its own.
+void addFirstTasks(bool fits, std::shared_ptr<const Table> table, const DiskTable &disk) {
+    Worker w;
+    prepareWorker(w);
+    if (fits) {
+        int64_t sum = 0;
+        for (int x : table->measures) {
+            sum += x;
+        }
+        writeRecord(w, 0, (uint32_t)table->measures.size(), sum);
+        Task *task = new Task();     // one task: all the rows, all the dimensions
+        task->kind = COMPUTE;
+        task->from = 0;
+        task->to = D;
+        task->view = 0;
+        task->outputRec = w.outputRec;
+        task->work = estimateWork((int64_t)table->measures.size(), 0, D);
+        task->table = table;
+        task->rows = allRows(*table);
+        addTaskLocked(task);         // no lock needed: there are no threads yet
+    } else {
+        bucOnDisk(w, disk, 0, 0);
+    }
+    flushAll(w);
+    totalWritten += w.written;
+}
+
 double now() {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -917,11 +1256,27 @@ double now() {
 }
 
 int main(int argc, char **argv) {
+    const char *program = argv[0];
+    numThreads = DEFAULT_THREADS;
+    if (numThreads == 0) {
+        numThreads = std::max(1, (int)std::thread::hardware_concurrency());
+    }
+    if (argc >= 3 && strcmp(argv[1], "-t") == 0) {
+        numThreads = atoi(argv[2]);
+        argc -= 2;               // skip these two, so the rest start at argv[1]
+        argv += 2;
+    }
     if (argc < 4 || argc > 6) {
-        fprintf(stderr, "Usage: %s factfile minsup outdir [memoryMB] [maxRows]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-t threads] factfile minsup outdir [memoryMB] [maxRows]\n",
+                program);
         fprintf(stderr, "Use - as outdir to count the results only\n");
         return 1;
     }
+    if (numThreads < 1 || numThreads > 1024) {
+        fprintf(stderr, "Error: threads must be 1 to 1024\n");
+        return 1;
+    }
+    int threadsWanted = numThreads;
     long long m = atoll(argv[2]);
     if (m < 1 || m > UINT32_MAX) {
         fprintf(stderr, "Error: minsup must be at least 1\n");
@@ -944,48 +1299,51 @@ int main(int argc, char **argv) {
     }
 
     double t0 = now();
-    Table table;
+    std::shared_ptr<Table> table = std::make_shared<Table>();
     DiskTable disk;
-    bool fits = readTable(argv[1], table, disk);
+    bool fits = readTable(argv[1], *table, disk);
     double t1 = now();
 
     if (writeFiles) {
         createFiles();
     }
     chooseOrder();
-    Worker w;
-    prepareWorker(w);
-
-    // Figure 5 writes "none" without checking minsup. This is the check.
-    long long N = fits ? (long long)table.measures.size() : disk.rows;
-    if (N >= minsup) {
-        if (fits) {
-            int64_t sum = 0;
-            for (int x : table.measures) {
-                sum += x;
-            }
-            writeRecord(w, 0, (uint32_t)N, sum);
-            bucInMemory(w, table, 0, D, 0);
-        } else {
-            bucOnDisk(w, disk, 0, 0);
-        }
+    long long N = fits ? (long long)table->measures.size() : disk.rows;
+    if (N >= minsup) {           // Figure 5 writes "none" without this check
+        addFirstTasks(fits, table, disk);
     }
 
-    // Write what is left in the buffers.
-    for (size_t view = 0; view < w.buffers.size(); view++) {
-        if (w.buffers[view].used > 0) {
-            flushBuffer((int)view, w.buffers[view]);
+    if (numThreads == 1) {
+        runThread();             // no new thread: main does all the tasks itself
+    } else {
+        // Start the threads and wait until all of them have finished.
+        std::vector<std::thread> threads;
+        for (int i = 0; i < numThreads; i++) {
+            threads.push_back(std::thread(runThread));
+        }
+        for (std::thread &thread : threads) {
+            thread.join();
         }
     }
     double t2 = now();
 
-    printf("%lld rows, %d views, %lld result tuples\n", N, 1 << D, w.written);
+    printf("%lld rows, %d views, %lld result tuples\n", N, 1 << D,
+           totalWritten.load());
     printf("read %.3f s, cube %.3f s\n", t1 - t0, t2 - t1);
+    if (numThreads == 1) {
+        printf("1 thread\n");
+    } else {
+        printf("%d threads, work given to an idle thread %d times\n", numThreads,
+               partsGiven.load());
+    }
+    if (numThreads < threadsWanted) {
+        printf("%d threads were asked for, but the memory limit is too small\n", threadsWanted);
+    }
     if (fits) {
         printf("the table fit in memory\n");
     } else {
         printf("the table did not fit in memory: %d splits, %.1f MB of temporary files\n",
-               splits, tempBytes / (double)MB);
+               splits.load(), tempBytes / (double)MB);
     }
     return 0;
 }

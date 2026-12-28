@@ -1,6 +1,8 @@
 #!/bin/bash
 # test.sh - checks buc against the lecture example and against brute, once in
 # memory and once with so few rows allowed in memory that it must use the disk.
+# Each check runs also with a second build of buc.cpp, in which the threads share
+# even the smallest work. The normal buc would do such small tables in one thread.
 # Usage: bash test.sh [number of random tests, default 200]
 # Run it after compiling gen, brute, buc and printview.
 
@@ -8,6 +10,8 @@ export LC_ALL=C                 # makes sort behave the same on every machine
 tests=${1:-200}
 dir=$(mktemp -d)                # a temporary folder for all the test files
 trap 'rm -rf "$dir"' EXIT       # delete it when the script ends
+
+g++ -std=c++17 -O2 -DMIN_SHARED_WORK=0 -pthread -o "$dir/buc_share" buc.cpp || exit 1
 
 # Prints all the binary views in folder $1 as lines like "AB:2 2 3 56", sorted.
 show_buc() {
@@ -52,21 +56,44 @@ for ((t = 1; t <= tests; t++)); do
     limits=(1 2 3 10 $((N / 10 + 1)) $((N / 3 + 1)) $((N / 2 + 1)) $N)
     maxRows=${limits[RANDOM % 8]}
 
-    rm -rf "$dir/buc" "$dir/disk" "$dir/brute"
-    ./gen $D $N "$dir/fact" $t "${cards[@]}" || exit 1
-    ./buc "$dir/fact" $minsup "$dir/buc" > /dev/null || exit 1
-    ./buc "$dir/fact" $minsup "$dir/disk" 100 $maxRows > /dev/null || exit 1
-    ./brute "$dir/fact" $minsup "$dir/brute" > /dev/null || exit 1
+    threads=$((RANDOM % 7 + 2))         # 2 to 8
 
-    if ! diff <(ls "$dir/buc") <(ls "$dir/brute") ||
-       ! diff <(show_buc "$dir/buc") <(show_brute "$dir/brute"); then
-        echo "FAILED: ./gen $D $N fact $t ${cards[*]}   with minsup $minsup"
-        exit 1
-    fi
-    if ! diff <(ls "$dir/disk") <(ls "$dir/brute") ||
-       ! diff <(show_buc "$dir/disk") <(show_brute "$dir/brute"); then
-        echo "FAILED from disk: ./gen $D $N fact $t ${cards[*]}   with minsup $minsup, maxRows $maxRows"
-        exit 1
-    fi
+    rm -rf "$dir"/out_* "$dir/brute"
+    ./gen $D $N "$dir/fact" $t "${cards[@]}" || exit 1
+    ./brute "$dir/fact" $minsup "$dir/brute" > /dev/null || exit 1
+    ./buc "$dir/fact" $minsup "$dir/out_memory" > /dev/null || exit 1
+    ./buc "$dir/fact" $minsup "$dir/out_disk" 100 $maxRows > /dev/null || exit 1
+    "$dir/buc_share" -t $threads "$dir/fact" $minsup "$dir/out_share_memory" > /dev/null || exit 1
+    "$dir/buc_share" -t $threads "$dir/fact" $minsup "$dir/out_share_disk" 100 $maxRows > /dev/null || exit 1
+
+    show_brute "$dir/brute" > "$dir/expected"
+    for out in "$dir"/out_*; do
+        if ! diff <(ls "$out") <(ls "$dir/brute") ||
+           ! diff <(show_buc "$out") "$dir/expected"; then
+            echo "FAILED: $(basename "$out"): ./gen $D $N fact $t ${cards[*]}   with minsup $minsup, maxRows $maxRows, $threads threads"
+            exit 1
+        fi
+    done
 done
 echo "random tests: $tests of $tests ok, in memory and from disk"
+
+# 3. Larger tables, so that the threads really work at the same time
+for ((t = 1; t <= 10; t++)); do
+    rm -rf "$dir"/out_* "$dir/brute"
+    ./gen 6 20000 "$dir/fact" $t 50 2 10 300 5 1000 || exit 1
+    ./brute "$dir/fact" $t "$dir/brute" > /dev/null || exit 1
+    show_brute "$dir/brute" > "$dir/expected"
+    "$dir/buc_share" -t 8 "$dir/fact" $t "$dir/out_memory" > "$dir/log" || exit 1
+    "$dir/buc_share" -t 8 "$dir/fact" $t "$dir/out_disk" 100 3000 > /dev/null || exit 1
+    if grep -q "idle thread 0 times" "$dir/log"; then
+        echo "FAILED: the threads did not share any work"
+        exit 1
+    fi
+    for out in "$dir"/out_*; do
+        if ! diff -q <(show_buc "$out") "$dir/expected"; then
+            echo "FAILED: $(basename "$out"), larger table $t"
+            exit 1
+        fi
+    done
+done
+echo "larger tables with 8 threads: 10 of 10 ok"
