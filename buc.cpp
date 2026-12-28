@@ -4,8 +4,10 @@
 // Compile: make             uses one thread per processor core
 //          make nothreads   uses one thread
 //
-// Usage: ./buc [-t threads] factfile minsup outdir [memoryMB] [maxRows]
+// Usage: ./buc [-t threads] [-c when] factfile minsup outdir [memoryMB] [maxRows]
 //   threads   how many threads to use, whichever way it was compiled
+//   when      when to collapse duplicates (merge identical rows into one):
+//             never, auto (the default: only where it seems to pay off) or always
 //   outdir    the folder for the views, or - to count the results only
 //   memoryMB  the most memory to use (default: half of the computer's memory)
 //   maxRows   the most rows to keep in memory at once. Only for tests: it makes
@@ -19,7 +21,7 @@
 // If the table does not fit, temporary files go to a folder buc_tmp_XXXXXX in
 // the current folder. It is deleted at the end.
 //
-// "Figure 5" and "5.3" in the comments refer to the paper
+// "Figure 5", "5.3" and "5.4" in the comments refer to the paper
 // (Beyer and Ramakrishnan, SIGMOD 1999).
 
 #include <algorithm>
@@ -55,6 +57,17 @@ const int FILE_LOCKS = 256;                // locks that the views' files share
 #define MIN_SHARED_WORK 1000000
 #endif
 
+// When to collapse duplicates (-c). With "auto" we first try a sample of the rows,
+// one in SAMPLE_PART. If at least MIN_SAMPLE_MERGED of the sample disappears, we
+// collapse all the rows, but stop if more than MOST_LEFT of them would be left.
+// The two numbers belong together: if every combination of values is equally
+// likely, 5% in the sample means about half of all the rows.
+enum CollapseMode { NEVER, AUTO, ALWAYS };
+const int SAMPLE_PART = 16;
+const double MIN_SAMPLE_MERGED = 0.05;
+const double MOST_LEFT = 0.5;
+const int64_t MIN_COLLAPSE_ROWS = 1000;    // with fewer rows, "auto" does not try
+
 // How many threads to use without -t. 0 means one per processor core.
 // "make nothreads" compiles with -DDEFAULT_THREADS=1.
 #ifndef DEFAULT_THREADS
@@ -76,14 +89,29 @@ int64_t memoryLimit;             // bytes
 int64_t maxRowsForTests = 0;     // 0 means no such limit
 int numThreads;
 int bufferSize;                  // bytes collected per view before writing
+CollapseMode collapseMode = AUTO;
+int64_t sharedTableBytes = 0;    // the fact table, if it is in memory
 
-// A table, or a piece of one, in memory.
+// A table, or a piece of one, in memory. There are two kinds:
+//   normal      each row is one row of the fact table, with its measure
+//   collapsed   each row stands for counts[r] identical rows of the fact table,
+//               and sums[r] is the sum of their measures
 struct Table {
     int width = 0;                   // how many dimensions it holds
     std::vector<int> column;         // dimension d is in column[d]
     std::vector<uint16_t> cells;     // column c of row r is cells[r * width + c]
-    std::vector<int> measures;       // the measure of row r is measures[r]
+    std::vector<int> measures;       // only in a normal table
+    bool collapsed = false;
+    std::vector<uint32_t> counts;    // only in a collapsed table
+    std::vector<int64_t> sums;       // only in a collapsed table
+    // We have already collapsed the duplicates on order[triedFrom], ...,
+    // order[D - 1], or seen that it is not worth it. -1: not tried.
+    int triedFrom = -1;
 };
+
+uint32_t rowsOf(const Table &t) {
+    return (uint32_t)(t.collapsed ? t.counts.size() : t.measures.size());
+}
 
 // ---------------------------------------------------------------------------
 // Data that changes while BUC runs. Each thread has its own Worker, so no thread
@@ -97,9 +125,12 @@ struct Buffer {
 struct Worker {
     std::vector<uint16_t> outputRec;             // current value of each dimension
     std::vector<std::vector<uint32_t>> counts;   // counts[d][v]: rows with value v
+    std::vector<std::vector<uint32_t>> tuples;   // the same, but a collapsed row
+                                                 // counts as all the rows in it
     std::vector<uint32_t> position;              // used only inside countingSort
     uint32_t *temp = NULL;                       // used only inside countingSort
     std::shared_ptr<const Table> table;          // the table it is working on
+    int64_t tableBytes = 0;                      // its size, if this thread made it
     std::vector<Buffer> buffers;                 // one for each view
     long long written = 0;                       // result tuples so far
 };
@@ -124,7 +155,7 @@ int64_t fixedMemory() {
     }
     int largest = 0;
     for (int c : card) {
-        perThread += 4 * (int64_t)c;         // Worker.counts
+        perThread += 8 * (int64_t)c;         // Worker.counts and Worker.tuples
         largest = std::max(largest, c);
     }
     perThread += 4 * (int64_t)largest;       // Worker.position
@@ -171,6 +202,33 @@ int64_t rowsThatFit(int width) {
         rows = std::min(rows, maxRowsForTests);
     }
     return rows;
+}
+
+// What one row of a collapsed table takes: its values, count and sum.
+int64_t collapsedRowBytes(int width) {
+    return 2 * width + 4 + 8;
+}
+
+// While we collapse, each row also needs up to 24 bytes in Collapser.slots.
+int64_t collapsingRowBytes(int width) {
+    return collapsedRowBytes(width) + 24;
+}
+
+// How many different rows one thread can have when it loads a table from disk
+// and collapses it at the same time.
+int64_t collapsedRowsThatFit(int width) {
+    int64_t rows = threadMemory() / 8 * 7 / collapsingRowBytes(width);
+    if (maxRowsForTests > 0) {
+        rows = std::min(rows, maxRowsForTests);
+    }
+    return rows;
+}
+
+// How many bytes this thread still has for a new collapsed table, while it works
+// on n row numbers ("rows" and "temp", 4 bytes each).
+int64_t spareMemory(const Worker &w, uint32_t n) {
+    int64_t mine = (tableMemory() - sharedTableBytes) / numThreads / 8 * 7;
+    return mine - 8 * (int64_t)n - w.tableBytes;
 }
 
 // How many rows the fact table can have for all threads to share it in memory.
@@ -319,9 +377,10 @@ struct TableReader {
     bool wantMeasures;
     std::vector<int> wanted;         // the dimensions to read
     std::vector<int> place;          // wanted[k] is column place[k] of the file
-    int64_t rowsBefore = 0;          // rows in the blocks we have already read
+    int part = 1;                    // 16: read only the first 1/16 of each block
+    int64_t rowsBefore = 0;          // rows in the blocks we have already passed
     // The current block:
-    uint32_t n = 0;                  // its rows
+    uint32_t n = 0;                  // its rows that we have read
     std::vector<int> measures;
     std::vector<uint16_t> cells;     // wanted[k] of row r is cells[k * blockRows + r]
 };
@@ -375,17 +434,18 @@ bool readBlock(TableReader &in) {
         return false;
     }
     int64_t blockStart = in.rowsBefore * (int64_t)(2 * t.dims.size() + 4);
-    in.n = (uint32_t)std::min((int64_t)t.blockRows, t.rows - in.rowsBefore);
+    uint32_t blockRows = (uint32_t)std::min((int64_t)t.blockRows, t.rows - in.rowsBefore);
+    in.n = (blockRows + in.part - 1) / in.part;      // rounded up
     if (in.wantMeasures) {
         readAt(in.file, in.measures.data(), 4 * (size_t)in.n, blockStart);
     }
     for (size_t k = 0; k < in.wanted.size(); k++) {
         // Before this column there are 4 bytes per row of measures and 2 bytes
         // per row for every column in front of it.
-        int64_t offset = blockStart + (int64_t)in.n * (4 + 2 * in.place[k]);
+        int64_t offset = blockStart + (int64_t)blockRows * (4 + 2 * in.place[k]);
         readAt(in.file, &in.cells[k * t.blockRows], 2 * (size_t)in.n, offset);
     }
-    in.rowsBefore += in.n;
+    in.rowsBefore += blockRows;
     return true;
 }
 
@@ -635,7 +695,8 @@ inline uint16_t valueOf(const Table &t, uint32_t row, int d) {
 }
 
 // CountingSort (Figure 5, line 6). Sorts the n row numbers by dimension d and
-// leaves the size of each partition in w.counts[d].
+// leaves the size of each partition in w.counts[d]. In a collapsed table the size
+// is not what we compare with minsup, so w.tuples[d] gets the real count.
 // Returns false, without sorting, if every partition is smaller than minsup.
 bool countingSort(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int d) {
     std::vector<uint32_t> &count = w.counts[d];
@@ -645,14 +706,21 @@ bool countingSort(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int d) 
     for (uint32_t i = 0; i < n; i++) {
         count[valueOf(t, rows[i], d)]++;
     }
+    if (t.collapsed) {
+        std::fill(w.tuples[d].begin(), w.tuples[d].end(), 0);
+        for (uint32_t i = 0; i < n; i++) {
+            w.tuples[d][valueOf(t, rows[i], d)] += t.counts[rows[i]];
+        }
+    }
 
     // 2. Find where each value's partition starts.
+    const std::vector<uint32_t> &tuples = t.collapsed ? w.tuples[d] : count;
     uint32_t start = 0;
     uint32_t largest = 0;
     for (int v = 0; v < card[d]; v++) {
         w.position[v] = start;
         start += count[v];
-        largest = std::max(largest, count[v]);
+        largest = std::max(largest, tuples[v]);
     }
     if (largest < minsup) {
         return false;
@@ -679,6 +747,176 @@ void comparisonSort(const Table &t, uint32_t *rows, uint32_t n, int d) {
     std::sort(rows, rows + n, [&t, d](uint32_t a, uint32_t b) {
         return valueOf(t, a, d) < valueOf(t, b, d);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Collapsing duplicates (5.4): merging identical rows into one
+//
+// A Collapser receives rows one by one and builds a collapsed table. To find out
+// quickly whether it already has an identical row, it uses a hash table: the
+// row's values are turned into a number, the hash, which says in which slot to
+// look. A slot has the number of a row in the new table, or EMPTY. If the slot has
+// a different row, we look in the next one, and so on.
+// ---------------------------------------------------------------------------
+const uint32_t EMPTY = UINT32_MAX;
+
+struct Collapser {
+    Table table;                     // the rows so far, all different
+    std::vector<uint32_t> slots;     // the size is always a power of 2
+    int64_t mostRows = 0;            // how many rows the table may have
+};
+
+// The dimensions order[start], ..., order[D - 1].
+std::vector<int> dimsFrom(int start) {
+    return std::vector<int>(order.begin() + start, order.end());
+}
+
+// Gives a table the columns order[start], ..., order[D - 1], in that order.
+void setColumns(Table &t, int start) {
+    std::vector<int> dims = dimsFrom(start);
+    t.width = (int)dims.size();
+    t.column.assign(D, -1);              // -1: not in this table
+    for (int k = 0; k < t.width; k++) {
+        t.column[dims[k]] = k;
+    }
+}
+
+// Prepares to collapse rows on the dimensions from order[start] on.
+void startCollapser(Collapser &c, int start, int64_t mostRows) {
+    setColumns(c.table, start);
+    c.table.collapsed = true;
+    c.table.triedFrom = start;
+    c.mostRows = mostRows;
+    // reserve only sets addresses aside. Memory is used as the rows come.
+    c.table.cells.reserve(mostRows * c.table.width);
+    c.table.counts.reserve(mostRows);
+    c.table.sums.reserve(mostRows);
+    c.slots.assign(1024, EMPTY);
+}
+
+// The slot of the row with these values, or the empty slot where it should go.
+size_t findSlot(const Collapser &c, const uint16_t *values) {
+    int width = c.table.width;
+    uint64_t hash = 0;
+    for (int k = 0; k < width; k++) {
+        hash = (hash + values[k] + 1) * 0x9E3779B97F4A7C15;  // a large odd number
+    }
+    hash ^= hash >> 32;                  // the upper bits are mixed best
+    size_t last = c.slots.size() - 1;    // hash & last is hash % slots.size()
+    size_t s = hash & last;
+    while (c.slots[s] != EMPTY &&
+           memcmp(&c.table.cells[(size_t)c.slots[s] * width], values, 2 * width) != 0) {
+        s = (s + 1) & last;
+    }
+    return s;
+}
+
+// Adds a row that stands for "count" rows of the fact table. Returns false if it
+// is a new row and the table already has mostRows.
+bool collapseRow(Collapser &c, const uint16_t *values, uint32_t count, int64_t sum) {
+    Table &t = c.table;
+    size_t s = findSlot(c, values);
+    if (c.slots[s] != EMPTY) {           // a duplicate
+        t.counts[c.slots[s]] += count;
+        t.sums[c.slots[s]] += sum;
+        return true;
+    }
+    uint32_t row = rowsOf(t);
+    if (row >= c.mostRows) {
+        return false;
+    }
+    c.slots[s] = row;
+    t.cells.insert(t.cells.end(), values, values + t.width);
+    t.counts.push_back(count);
+    t.sums.push_back(sum);
+
+    // At least half of the slots stay empty, so that searches are short. If
+    // there are too few, make twice as many and put every row in its new slot.
+    if (2 * (size_t)rowsOf(t) > c.slots.size()) {
+        std::vector<uint32_t> bigger(2 * c.slots.size(), EMPTY);
+        c.slots.swap(bigger);
+        for (uint32_t r = 0; r < rowsOf(t); r++) {
+            c.slots[findSlot(c, &t.cells[(size_t)r * t.width])] = r;
+        }
+    }
+    return true;
+}
+
+// Was enough of the sample merged to go on with all the rows?
+bool sampleIsGood(const Collapser &sample, int64_t sampleRows) {
+    return sampleRows - rowsOf(sample.table) >= MIN_SAMPLE_MERGED * sampleRows;
+}
+
+// For the last line of the program's output.
+std::atomic<int> collapses{0};               // how many times we collapsed rows
+std::atomic<int64_t> rowsBeforeCollapse{0};
+std::atomic<int64_t> rowsAfterCollapse{0};
+
+// Makes the finished table the one this thread works on. "before" is how many
+// rows went in.
+void useCollapsed(Worker &w, Collapser &c, int64_t before) {
+    collapses++;
+    rowsBeforeCollapse += before;
+    rowsAfterCollapse += rowsOf(c.table);
+    w.tableBytes = rowsOf(c.table) * collapsedRowBytes(c.table.width);
+    w.table = std::make_shared<const Table>(std::move(c.table));
+}
+
+// Adds every step-th of our rows to c. Returns false if they are too many.
+bool collapseRows(Collapser &c, const Table &t, const std::vector<uint32_t> &rows,
+                  int start, int step) {
+    uint16_t values[26];
+    for (size_t i = 0; i < rows.size(); i += step) {
+        uint32_t row = rows[i];
+        for (int k = start; k < D; k++) {
+            values[k - start] = valueOf(t, row, order[k]);
+        }
+        uint32_t count = t.collapsed ? t.counts[row] : 1;
+        int64_t sum = t.collapsed ? t.sums[row] : t.measures[row];
+        if (!collapseRow(c, values, count, sum)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Replaces w.table and "rows" by a collapsed table with the same data, but only
+// the dimensions from order[start] on. If it is not worth it, or there is no
+// memory for it, changes nothing: collapsing is never needed for correctness.
+void collapseInMemory(Worker &w, std::vector<uint32_t> &rows, int start) {
+    const Table &t = *w.table;
+    int64_t n = (int64_t)rows.size();
+    if (collapseMode == NEVER || t.triedFrom == start) {
+        return;
+    }
+    int64_t mostRows = spareMemory(w, (uint32_t)n) / collapsingRowBytes(D - start);
+    if (collapseMode == AUTO) {
+        // With one dimension left, sorting once is cheaper than collapsing.
+        if (start == D - 1 || n < MIN_COLLAPSE_ROWS) {
+            return;
+        }
+        Collapser sample;
+        startCollapser(sample, start, std::max((int64_t)0, std::min(mostRows, n / SAMPLE_PART + 1)));
+        if (!collapseRows(sample, t, rows, start, SAMPLE_PART) ||
+            !sampleIsGood(sample, (n + SAMPLE_PART - 1) / SAMPLE_PART)) {
+            return;
+        }
+        mostRows = std::min(mostRows, (int64_t)(n * MOST_LEFT));
+    }
+    mostRows = std::min(mostRows, n);
+    if (mostRows < 1) {
+        return;
+    }
+    Collapser c;
+    startCollapser(c, start, mostRows);
+    if (!collapseRows(c, t, rows, start, 1)) {
+        return;
+    }
+    useCollapsed(w, c, n);
+    rows.resize(rowsOf(*w.table));
+    for (uint32_t r = 0; r < rows.size(); r++) {
+        rows[r] = r;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -825,10 +1063,11 @@ bool giveAway(Worker &w, const uint32_t *rows, uint32_t n, int from, int to, int
 // Writes the current record to this view and to every view that adds
 // dimensions from order[start] on. They all have the same count and sum,
 // because the partition has only one row (WriteAncestors, Figure 5, line 2).
-void writeAncestors(Worker &w, int64_t sum, int start, int view) {
-    writeRecord(w, view, 1, sum);
+// The count is 1, except for a collapsed row.
+void writeAncestors(Worker &w, uint32_t count, int64_t sum, int start, int view) {
+    writeRecord(w, view, count, sum);
     for (int i = start; i < D; i++) {
-        writeAncestors(w, sum, i + 1, view | (1 << order[i]));
+        writeAncestors(w, count, sum, i + 1, view | (1 << order[i]));
     }
 }
 
@@ -861,6 +1100,15 @@ uint32_t shareGroups(Worker &w, const Table &t, uint32_t *rows, uint32_t k,
     return n;
 }
 
+// How many rows of the fact table these n rows of a collapsed table stand for.
+uint32_t countTuples(const Table &t, const uint32_t *rows, uint32_t n) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        count += t.counts[rows[i]];
+    }
+    return count;
+}
+
 // The body of Figure 5's loop (lines 5 to 14), for the one dimension order[i]:
 // partitions the rows by it and calls buc for each value that reaches minsup.
 void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
@@ -879,17 +1127,19 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
             while (k + c < n && valueOf(t, rows[k + c], d) == v) {
                 c++;
             }
-            if (c >= minsup) {                           // line 10
+            uint32_t tuples = t.collapsed ? countTuples(t, rows + k, c) : c;
+            if (tuples >= minsup) {                      // line 10
                 w.outputRec[d] = v;                      // line 11
                 buc(w, t, rows + k, c, i + 1, newView);  // line 12
             }
             k += c;                                      // line 14
         }
     } else if (countingSort(w, t, rows, n, d)) {         // line 6
+        const std::vector<uint32_t> &tuples = t.collapsed ? w.tuples[d] : w.counts[d];
         uint32_t k = 0;                                  // line 7
         for (int v = 0; v < card[d] && k < n; v++) {     // line 8
             uint32_t c = w.counts[d][v];                 // line 9
-            if (c > 0 && c >= minsup) {                  // line 10: the pruning
+            if (c > 0 && tuples[v] >= minsup) {          // line 10: the pruning
                 n = shareGroups(w, t, rows, k, n, i, view);
                 w.outputRec[d] = (uint16_t)v;            // line 11
                 buc(w, t, rows + k, c, i + 1, newView);  // line 12
@@ -919,25 +1169,38 @@ void partitionByEach(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
 //   rows, n   the partition: n row numbers
 //   start     which position of order[] to continue from ("dim" in the paper)
 //   view      bitmask of the dimensions that are fixed in this partition
-// The caller has already checked that n >= minsup.
+// The caller has already checked that they stand for at least minsup rows.
 void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int view) {
     // Line 2: one row needs no more partitioning.
     if (n == 1) {
         for (int i = start; i < D; i++) {
             w.outputRec[order[i]] = valueOf(t, rows[0], order[i]);
         }
-        writeAncestors(w, t.measures[rows[0]], start, view);
+        if (t.collapsed) {
+            writeAncestors(w, t.counts[rows[0]], t.sums[rows[0]], start, view);
+        } else {
+            writeAncestors(w, 1, t.measures[rows[0]], start, view);
+        }
         return;
     }
 
-    // Line 1: aggregate. The count is n, so only the sum needs a loop.
+    // Line 1: aggregate. In a normal table the count is n.
+    uint32_t count = 0;
     int64_t sum = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        sum += t.measures[rows[i]];
+    if (t.collapsed) {
+        for (uint32_t i = 0; i < n; i++) {
+            count += t.counts[rows[i]];
+            sum += t.sums[rows[i]];
+        }
+    } else {
+        count = n;
+        for (uint32_t i = 0; i < n; i++) {
+            sum += t.measures[rows[i]];
+        }
     }
 
     // Line 3: write the result tuple.
-    writeRecord(w, view, n, sum);
+    writeRecord(w, view, count, sum);
 
     // Line 4: add each remaining dimension in turn.
     partitionByEach(w, t, rows, n, start, D, view);
@@ -945,16 +1208,26 @@ void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int v
 
 // Does a COMPUTE task, or a LOAD task after its table was loaded into w.table.
 // The tuple of "view" itself has already been written.
+// This is the paper's BUC-Dedup (5.4): the same loop as partitionByEach, but
+// before each dimension it collapses the duplicates on that and the later ones.
+// Each time there is one dimension less, so more rows become identical.
 void computeRows(Worker &w, std::vector<uint32_t> &rows, int from, int to, int view) {
     std::vector<uint32_t> temp(rows.size());
     w.temp = temp.data();
-    partitionByEach(w, *w.table, rows.data(), (uint32_t)rows.size(), from, to, view);
+    for (int i = from; i < to; i++) {
+        // Give away first, so that the threads collapse at the same time.
+        if (i + 1 < to && giveAway(w, rows.data(), (uint32_t)rows.size(), i + 1, to, view)) {
+            to = i + 1;
+        }
+        collapseInMemory(w, rows, i);
+        partitionAndRecurse(w, *w.table, rows.data(), (uint32_t)rows.size(), i, view);
+    }
     w.temp = NULL;
 }
 
 // The row numbers of a whole table: 0, 1, ..., n - 1.
 std::vector<uint32_t> allRows(const Table &t) {
-    std::vector<uint32_t> rows(t.measures.size());
+    std::vector<uint32_t> rows(rowsOf(t));
     for (uint32_t r = 0; r < rows.size(); r++) {
         rows[r] = r;
     }
@@ -963,27 +1236,20 @@ std::vector<uint32_t> allRows(const Table &t) {
 
 // ---------------------------------------------------------------------------
 // The algorithm on disk (the paper calls this part BUC-External, 5.3)
+//
+// The rows on disk are never collapsed. We collapse them while loading them.
 // ---------------------------------------------------------------------------
-
-// The dimensions order[start], ..., order[D - 1].
-std::vector<int> dimsFrom(int start) {
-    return std::vector<int>(order.begin() + start, order.end());
-}
 
 // Brings a table from disk to memory, with the dimensions from order[start] on.
 Table loadTable(const DiskTable &disk, int start) {
     Table t;
-    std::vector<int> dims = dimsFrom(start);
-    t.width = (int)dims.size();
-    t.column.assign(D, -1);              // -1: not in this table
-    for (int k = 0; k < t.width; k++) {
-        t.column[dims[k]] = k;
-    }
+    setColumns(t, start);
+    t.triedFrom = start;                 // loadCollapsed was tried before this
     t.cells.resize(disk.rows * t.width);
     t.measures.resize(disk.rows);
 
     TableReader in;
-    startReader(in, disk, dims, true);
+    startReader(in, disk, dimsFrom(start), true);
     size_t row = 0;                      // where the current block starts
     while (readBlock(in)) {
         memcpy(&t.measures[row], in.measures.data(), 4 * (size_t)in.n);
@@ -996,6 +1262,60 @@ Table loadTable(const DiskTable &disk, int start) {
         row += in.n;
     }
     return t;
+}
+
+// Adds the rows of a table on disk to c, or only the first 1/part of each block.
+// "read" becomes how many rows that was. Returns false if they are too many.
+bool collapseFromDisk(Collapser &c, const DiskTable &disk, int start, int part,
+                      int64_t &read) {
+    TableReader in;
+    startReader(in, disk, dimsFrom(start), true);
+    in.part = part;
+    uint16_t values[26];
+    read = 0;
+    while (readBlock(in)) {
+        for (uint32_t r = 0; r < in.n; r++) {
+            for (int k = 0; k < D - start; k++) {
+                values[k] = in.cells[(size_t)k * disk.blockRows + r];
+            }
+            if (!collapseRow(c, values, 1, in.measures[r])) {
+                close(in.file);
+                return false;
+            }
+        }
+        read += in.n;
+    }
+    return true;
+}
+
+// Loads a table from disk into w.table and collapses it at the same time, so only
+// the different rows have to fit in memory. Returns false, and loads nothing, if
+// they do not fit or if it is not worth it.
+bool loadCollapsed(Worker &w, const DiskTable &disk, int start) {
+    if (collapseMode == NEVER) {
+        return false;
+    }
+    int64_t mostRows = std::min(collapsedRowsThatFit(D - start), disk.rows);
+    int64_t read;
+    if (collapseMode == AUTO) {
+        if (start == D - 1 || disk.rows < MIN_COLLAPSE_ROWS) {
+            return false;
+        }
+        Collapser sample;
+        startCollapser(sample, start, mostRows);
+        if (!collapseFromDisk(sample, disk, start, SAMPLE_PART, read) ||
+            !sampleIsGood(sample, read)) {
+            return false;
+        }
+        mostRows = std::min(mostRows, (int64_t)(disk.rows * MOST_LEFT));
+    }
+    Collapser c;
+    startCollapser(c, start, mostRows);
+    if (!collapseFromDisk(c, disk, start, 1, read)) {
+        return false;
+    }
+    useCollapsed(w, c, disk.rows);
+    return true;
 }
 
 // A part of a table that was split by one dimension. It has the rows of one or
@@ -1113,24 +1433,38 @@ std::shared_ptr<const DiskTable> shareDiskTable(const DiskTable &disk) {
     });
 }
 
-// The same job as buc, for a table on disk. "start" and "view" mean the same.
-// It only adds the tasks; the threads do them later, in any order.
-// The caller has already checked that the table has at least minsup rows.
-void bucOnDisk(Worker &w, const DiskTable &table, int start, int view) {
-    // Lines 1 and 3. The sum was added up while the table was being written.
-    writeRecord(w, view, (uint32_t)table.rows, table.sum);
-
-    // Line 4: add each remaining dimension in turn.
-    std::shared_ptr<const DiskTable> disk = shareDiskTable(table);
+// Figure 5's loop (line 4) for a table on disk, for the dimensions from
+// order[start] on. It only adds the tasks; the threads do them later.
+void addDimensionTasks(Worker &w, std::shared_ptr<const DiskTable> disk, int start,
+                       int view) {
     for (int i = start; i < D; i++) {
         // Other tasks do the dimensions before order[i], so we count only the
         // rest. As soon as they fit, everything left is one task in memory.
-        if (disk->rows <= rowsThatFit(D - i)) {
+        // They may also fit only after collapsing. We cannot know that yet, so we
+        // add the same task, and if it fails it calls splitInstead. For the last
+        // dimension this is not needed: one read is enough (splitAndAddTasks).
+        bool fits = disk->rows <= rowsThatFit(D - i);
+        if (fits || (collapseMode != NEVER && i < D - 1)) {
             addDiskTask(w, LOAD, disk, i, D, view);
             return;
         }
         addDiskTask(w, SPLIT, disk, i, i + 1, view);
     }
+}
+
+// The dimensions from order[i] on do not fit in memory, not even collapsed.
+// So split by order[i], and try again without it.
+void splitInstead(Worker &w, std::shared_ptr<const DiskTable> disk, int i, int view) {
+    addDiskTask(w, SPLIT, disk, i, i + 1, view);
+    addDimensionTasks(w, disk, i + 1, view);
+}
+
+// The same job as buc, for a table on disk. "start" and "view" mean the same.
+// The caller has already checked that the table has at least minsup rows.
+void bucOnDisk(Worker &w, const DiskTable &table, int start, int view) {
+    // Lines 1 and 3. The sum was added up while the table was being written.
+    writeRecord(w, view, (uint32_t)table.rows, table.sum);
+    addDimensionTasks(w, shareDiskTable(table), start, view);
 }
 
 // Does a SPLIT task: splits the table by order[i] and adds a task for each piece.
@@ -1171,8 +1505,10 @@ void chooseOrder() {
 void prepareWorker(Worker &w) {
     w.outputRec.resize(D);
     w.counts.resize(D);
+    w.tuples.resize(D);
     for (int d = 0; d < D; d++) {
         w.counts[d].resize(card[d]);
+        w.tuples[d].resize(card[d]);
     }
     w.position.resize(*std::max_element(card.begin(), card.end()));
     if (writeFiles) {
@@ -1183,10 +1519,19 @@ void prepareWorker(Worker &w) {
 // Does one task.
 void doTask(Worker &w, Task &task) {
     w.outputRec = task.outputRec;
+    w.tableBytes = 0;
     if (task.kind == SPLIT) {
         splitAndAddTasks(w, *task.disk, task.from, task.view);
     } else if (task.kind == LOAD) {
-        w.table = std::make_shared<const Table>(loadTable(*task.disk, task.from));
+        if (!loadCollapsed(w, *task.disk, task.from)) {
+            int width = D - task.from;
+            if (task.disk->rows > rowsThatFit(width)) {
+                splitInstead(w, task.disk, task.from, task.view);
+                return;
+            }
+            w.table = std::make_shared<const Table>(loadTable(*task.disk, task.from));
+            w.tableBytes = task.disk->rows * (2 * width + 4);
+        }
         task.disk = NULL;        // we do not need the file any more
         std::vector<uint32_t> rows = allRows(*w.table);
         computeRows(w, rows, task.from, task.to, task.view);
@@ -1261,14 +1606,25 @@ int main(int argc, char **argv) {
     if (numThreads == 0) {
         numThreads = std::max(1, (int)std::thread::hardware_concurrency());
     }
-    if (argc >= 3 && strcmp(argv[1], "-t") == 0) {
-        numThreads = atoi(argv[2]);
+    while (argc >= 3 && (strcmp(argv[1], "-t") == 0 || strcmp(argv[1], "-c") == 0)) {
+        if (strcmp(argv[1], "-t") == 0) {
+            numThreads = atoi(argv[2]);
+        } else if (strcmp(argv[2], "never") == 0) {
+            collapseMode = NEVER;
+        } else if (strcmp(argv[2], "auto") == 0) {
+            collapseMode = AUTO;
+        } else if (strcmp(argv[2], "always") == 0) {
+            collapseMode = ALWAYS;
+        } else {
+            fprintf(stderr, "Error: -c must be never, auto or always\n");
+            return 1;
+        }
         argc -= 2;               // skip these two, so the rest start at argv[1]
         argv += 2;
     }
     if (argc < 4 || argc > 6) {
-        fprintf(stderr, "Usage: %s [-t threads] factfile minsup outdir [memoryMB] [maxRows]\n",
-                program);
+        fprintf(stderr, "Usage: %s [-t threads] [-c never|auto|always] "
+                "factfile minsup outdir [memoryMB] [maxRows]\n", program);
         fprintf(stderr, "Use - as outdir to count the results only\n");
         return 1;
     }
@@ -1309,6 +1665,9 @@ int main(int argc, char **argv) {
     }
     chooseOrder();
     long long N = fits ? (long long)table->measures.size() : disk.rows;
+    if (fits) {
+        sharedTableBytes = N * (2 * D + 4);
+    }
     if (N >= minsup) {           // Figure 5 writes "none" without this check
         addFirstTasks(fits, table, disk);
     }
@@ -1344,6 +1703,12 @@ int main(int argc, char **argv) {
     } else {
         printf("the table did not fit in memory: %d splits, %.1f MB of temporary files\n",
                splits.load(), tempBytes / (double)MB);
+    }
+    if (collapseMode == NEVER) {
+        printf("duplicates were not collapsed\n");
+    } else {
+        printf("duplicates collapsed %d times: %lld rows became %lld\n", collapses.load(),
+               (long long)rowsBeforeCollapse, (long long)rowsAfterCollapse);
     }
     return 0;
 }

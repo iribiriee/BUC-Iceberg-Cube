@@ -3,6 +3,8 @@
 # memory and once with so few rows allowed in memory that it must use the disk.
 # Each check runs also with a second build of buc.cpp, in which the threads share
 # even the smallest work. The normal buc would do such small tables in one thread.
+# It also runs with "-c always", because with so few rows the normal buc would not
+# try to collapse duplicates.
 # Usage: bash test.sh [number of random tests, default 200]
 # Run it after compiling gen, brute, buc and printview.
 
@@ -57,38 +59,52 @@ for ((t = 1; t <= tests; t++)); do
     maxRows=${limits[RANDOM % 8]}
 
     threads=$((RANDOM % 7 + 2))         # 2 to 8
+    skews=(0 0 1 2.5)
+    skew=${skews[RANDOM % 4]}           # half of the tables have skew
 
     rm -rf "$dir"/out_* "$dir/brute"
-    ./gen $D $N "$dir/fact" $t "${cards[@]}" || exit 1
+    ./gen -z $skew $D $N "$dir/fact" $t "${cards[@]}" || exit 1
     ./brute "$dir/fact" $minsup "$dir/brute" > /dev/null || exit 1
     ./buc "$dir/fact" $minsup "$dir/out_memory" > /dev/null || exit 1
     ./buc "$dir/fact" $minsup "$dir/out_disk" 100 $maxRows > /dev/null || exit 1
     "$dir/buc_share" -t $threads "$dir/fact" $minsup "$dir/out_share_memory" > /dev/null || exit 1
     "$dir/buc_share" -t $threads "$dir/fact" $minsup "$dir/out_share_disk" 100 $maxRows > /dev/null || exit 1
+    ./buc -t 1 -c always "$dir/fact" $minsup "$dir/out_collapse_memory" > /dev/null || exit 1
+    ./buc -t 1 -c always "$dir/fact" $minsup "$dir/out_collapse_disk" 100 $maxRows > /dev/null || exit 1
+    "$dir/buc_share" -c always -t $threads "$dir/fact" $minsup "$dir/out_share_collapse_memory" > /dev/null || exit 1
+    "$dir/buc_share" -c always -t $threads "$dir/fact" $minsup "$dir/out_share_collapse_disk" 100 $maxRows > /dev/null || exit 1
 
     show_brute "$dir/brute" > "$dir/expected"
     for out in "$dir"/out_*; do
         if ! diff <(ls "$out") <(ls "$dir/brute") ||
            ! diff <(show_buc "$out") "$dir/expected"; then
-            echo "FAILED: $(basename "$out"): ./gen $D $N fact $t ${cards[*]}   with minsup $minsup, maxRows $maxRows, $threads threads"
+            echo "FAILED: $(basename "$out"): ./gen -z $skew $D $N fact $t ${cards[*]}   with minsup $minsup, maxRows $maxRows, $threads threads"
             exit 1
         fi
     done
 done
 echo "random tests: $tests of $tests ok, in memory and from disk"
 
-# 3. Larger tables, so that the threads really work at the same time
+# 3. Larger tables, so that the threads really work at the same time. Half of them
+#    have skew, so that the normal "-c auto" really collapses duplicates.
 for ((t = 1; t <= 10; t++)); do
+    skew=$((t % 2 * 2))             # 2 or 0
     rm -rf "$dir"/out_* "$dir/brute"
-    ./gen 6 20000 "$dir/fact" $t 50 2 10 300 5 1000 || exit 1
+    ./gen -z $skew 6 20000 "$dir/fact" $t 50 2 10 300 5 1000 || exit 1
     ./brute "$dir/fact" $t "$dir/brute" > /dev/null || exit 1
     show_brute "$dir/brute" > "$dir/expected"
-    "$dir/buc_share" -t 8 "$dir/fact" $t "$dir/out_memory" > "$dir/log" || exit 1
-    "$dir/buc_share" -t 8 "$dir/fact" $t "$dir/out_disk" 100 3000 > /dev/null || exit 1
-    if grep -q "idle thread 0 times" "$dir/log"; then
-        echo "FAILED: the threads did not share any work"
-        exit 1
-    fi
+    for when in never auto always; do
+        "$dir/buc_share" -c $when -t 8 "$dir/fact" $t "$dir/out_memory_$when" > "$dir/log" || exit 1
+        "$dir/buc_share" -c $when -t 8 "$dir/fact" $t "$dir/out_disk_$when" 100 3000 > "$dir/log_disk" || exit 1
+        if grep -q "idle thread 0 times" "$dir/log"; then
+            echo "FAILED: the threads did not share any work"
+            exit 1
+        fi
+        if [ $skew != 0 ] && grep -q "collapsed 0 times" "$dir/log" "$dir/log_disk"; then
+            echo "FAILED: no duplicates were collapsed"
+            exit 1
+        fi
+    done
     for out in "$dir"/out_*; do
         if ! diff -q <(show_buc "$out") "$dir/expected"; then
             echo "FAILED: $(basename "$out"), larger table $t"
