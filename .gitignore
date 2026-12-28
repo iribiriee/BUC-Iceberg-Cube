@@ -1,6 +1,7 @@
 gen
 brute
 buc
+printview
 out_*/
 fact*
 *.bin
