@@ -1,5 +1,6 @@
 #!/bin/bash
-# test.sh - checks buc against the lecture example and against brute.
+# test.sh - checks buc against the lecture example and against brute, once in
+# memory and once with so few rows allowed in memory that it must use the disk.
 # Usage: bash test.sh [number of random tests, default 200]
 # Run it after compiling gen, brute, buc and printview.
 
@@ -26,6 +27,13 @@ if ! diff <(show_buc "$dir/lecture") <(sort lecture_expected.txt); then
     echo "FAILED: lecture example"
     exit 1
 fi
+for maxRows in 1 2 3; do
+    ./buc lecture.txt 2 "$dir/lecture_disk" 100 $maxRows > /dev/null || exit 1
+    if ! diff <(show_buc "$dir/lecture_disk") <(sort lecture_expected.txt); then
+        echo "FAILED: lecture example from disk, maxRows $maxRows"
+        exit 1
+    fi
+done
 echo "lecture example: ok"
 
 # 2. Random tables: 1-6 dimensions, 1-300 rows, minsup 1-5
@@ -40,9 +48,14 @@ for ((t = 1; t <= tests; t++)); do
         cards+=(${sizes[RANDOM % 8]})
     done
 
-    rm -rf "$dir/buc" "$dir/brute"
+    # From 1 row up to the whole table. Small values split again and again.
+    limits=(1 2 3 10 $((N / 10 + 1)) $((N / 3 + 1)) $((N / 2 + 1)) $N)
+    maxRows=${limits[RANDOM % 8]}
+
+    rm -rf "$dir/buc" "$dir/disk" "$dir/brute"
     ./gen $D $N "$dir/fact" $t "${cards[@]}" || exit 1
     ./buc "$dir/fact" $minsup "$dir/buc" > /dev/null || exit 1
+    ./buc "$dir/fact" $minsup "$dir/disk" 100 $maxRows > /dev/null || exit 1
     ./brute "$dir/fact" $minsup "$dir/brute" > /dev/null || exit 1
 
     if ! diff <(ls "$dir/buc") <(ls "$dir/brute") ||
@@ -50,5 +63,10 @@ for ((t = 1; t <= tests; t++)); do
         echo "FAILED: ./gen $D $N fact $t ${cards[*]}   with minsup $minsup"
         exit 1
     fi
+    if ! diff <(ls "$dir/disk") <(ls "$dir/brute") ||
+       ! diff <(show_buc "$dir/disk") <(show_brute "$dir/brute"); then
+        echo "FAILED from disk: ./gen $D $N fact $t ${cards[*]}   with minsup $minsup, maxRows $maxRows"
+        exit 1
+    fi
 done
-echo "random tests: $tests of $tests ok"
+echo "random tests: $tests of $tests ok, in memory and from disk"
