@@ -6,3 +6,5 @@ out_*/
 fact*
 *.bin
 skew*.txt
+/sorts
+timing_data/

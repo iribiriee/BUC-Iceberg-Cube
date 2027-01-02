@@ -4,7 +4,7 @@
 // Compile: make             uses one thread per processor core
 //          make nothreads   uses one thread
 //
-// Usage: ./buc [-t threads] [-c when] factfile minsup outdir [memoryMB] [maxRows]
+// Usage: ./buc [-t threads] [-c when] [switches] factfile minsup outdir [memoryMB] [maxRows]
 //   threads   how many threads to use, whichever way it was compiled
 //   when      when to collapse duplicates (merge identical rows into one):
 //             never, auto (the default: only where it seems to pay off) or always
@@ -12,6 +12,28 @@
 //   memoryMB  the most memory to use (default: half of the computer's memory)
 //   maxRows   the most rows to keep in memory at once. Only for tests: it makes
 //             a small table take the same path as one that does not fit.
+//
+// The switches turn one optimization off, or change it, so that timing.sh can time
+// the program with and without it. The results are the same with all of them. The
+// first choice is what buc does without the switch.
+//   -stop on|off      stop countingSort early if no group reaches minsup
+//   -sort mix|counting|comparison|k
+//                     how to partition: mix sorts by comparing when there are fewer
+//                     rows than a quarter of the cardinality (5.3). A number k
+//                     does the same with 1/k of the cardinality
+//   -one on|off       the shortcut for a group of one row (Figure 5, line 2)
+//   -order largest|smallest|file
+//                     which dimension goes first (5.3.1); file is A, B, C, ...
+//   -batch off|on     let countingSort read the values of 256 rows first and count
+//                     them afterwards (see readValues)
+//   -buffer bytes     how much to collect per view before writing (16384). With 1,
+//                     every result tuple is written on its own
+//   -read plain|mmap  how to read the temporary files: copy them with pread, or
+//                     map them into memory
+// Two more only measure, and make buc slower:
+//   -parts off|on     also print how much of the time went to partitioning
+//   -cold off|on      really write the temporary files to the disk and read them
+//                     from it, instead of from the system's copy in memory
 //
 // Output: one binary file per view in outdir (none, A, B, AB, ...).
 // Each record is: the view's dimension values (2 bytes each, in letter order),
@@ -38,14 +60,15 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
 
-const int MAX_BUFFER = 16 * 1024;          // most bytes collected per view
 const int MAX_BLOCK_ROWS = 64 * 1024;      // most rows in one block on disk
+const uint32_t BATCH = 256;                // rows that -batch on reads at a time
 const int64_t MB = 1024 * 1024;
 const int64_t PROGRAM_MEMORY = 4 * MB;     // roughly, the program and its libraries
 const int FILE_LOCKS = 256;                // locks that the views' files share
@@ -92,6 +115,22 @@ int bufferSize;                  // bytes collected per view before writing
 CollapseMode collapseMode = AUTO;
 int64_t sharedTableBytes = 0;    // the fact table, if it is in memory
 
+// The switches for the timing experiments (see the top of the file).
+enum OrderMode { LARGEST, SMALLEST, FILE_ORDER };
+bool earlyStop = true;           // -stop
+int64_t sortSwitch = 4;          // -sort: compare if rows < cardinality / this
+bool alwaysCount = false;        // -sort counting
+bool alwaysCompare = false;      // -sort comparison
+std::vector<uint32_t> compareBelow;   // filled from these three: partition by
+                                 // dimension d by comparing if rows < compareBelow[d]
+bool oneRowShortcut = true;      // -one
+bool batchReads = false;         // -batch
+OrderMode orderMode = LARGEST;   // -order
+int maxBuffer = 16 * 1024;       // -buffer: most bytes collected per view
+bool useMmap = false;            // -read mmap
+bool timeParts = false;          // -parts
+bool coldFiles = false;          // -cold
+
 // A table, or a piece of one, in memory. There are two kinds:
 //   normal      each row is one row of the fact table, with its measure
 //   collapsed   each row stands for counts[r] identical rows of the fact table,
@@ -133,6 +172,11 @@ struct Worker {
     int64_t tableBytes = 0;                      // its size, if this thread made it
     std::vector<Buffer> buffers;                 // one for each view
     long long written = 0;                       // result tuples so far
+    // Only with -parts on:
+    double sortSeconds = 0;                      // time spent partitioning
+    long long sorts = 0;                         // how many times we partitioned
+    long long sortedRows = 0;                    // how many rows that was in total
+    long long stoppedRows = 0;                   // of these, not moved: early stop
 };
 
 // ---------------------------------------------------------------------------
@@ -178,7 +222,7 @@ void divideMemory() {
     while (true) {
         int64_t size = memoryLimit / 4 / (1 << D) / numThreads;
         int64_t largestRecord = 2 * D + 4 + 8;
-        size = std::min(size, (int64_t)MAX_BUFFER);
+        size = std::min(size, (int64_t)maxBuffer);
         bufferSize = (int)std::max(size, largestRecord);
         if (threadMemory() >= MB) {
             return;
@@ -362,18 +406,39 @@ void addRow(TableWriter &out, const uint16_t *values, int measure) {
     }
 }
 
+// Only with -cold on. Linux keeps the files we use in free memory, so reading a
+// file that we have just written normally does not touch the disk. This waits until
+// the file is really on the disk, and then asks Linux to forget its copy.
+void dropFromCache(const DiskTable &table) {
+    int file = open(table.file.c_str(), O_RDONLY);
+    if (file < 0 || fdatasync(file) != 0 ||
+        posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) != 0) {
+        fprintf(stderr, "Error: -cold does not work with %s\n", table.file.c_str());
+        stopProgram();
+    }
+    close(file);
+}
+
 // Writes the last block and returns the finished table.
 DiskTable finishWriter(TableWriter &out) {
     if (out.used > 0) {
         writeBlock(out);
     }
+    if (coldFiles) {
+        dropFromCache(out.table);
+    }
     return out.table;
 }
 
-// Reads a DiskTable block by block, only the columns we ask for.
+// Reads a DiskTable block by block, only the columns we ask for. There are two ways:
+//   plain   pread copies each column from the file to our own array, "cells"
+//   mmap    the whole file gets addresses in memory, as if it were an array. There
+//           is nothing to copy: "column" points straight into the file, and Linux
+//           brings each part from the disk when we touch it
 struct TableReader {
     const DiskTable *table;
     int file;
+    char *map = NULL;                // where the file is mapped; NULL with plain
     bool wantMeasures;
     std::vector<int> wanted;         // the dimensions to read
     std::vector<int> place;          // wanted[k] is column place[k] of the file
@@ -382,8 +447,14 @@ struct TableReader {
     // The current block:
     uint32_t n = 0;                  // its rows that we have read
     std::vector<int> measures;
-    std::vector<uint16_t> cells;     // wanted[k] of row r is cells[k * blockRows + r]
+    std::vector<const uint16_t *> column;   // wanted[k] of row r is column[k][r]
+    std::vector<uint16_t> cells;     // what "column" points to; empty with mmap
 };
+
+// How many bytes the table's file has.
+size_t fileBytes(const DiskTable &table) {
+    return (size_t)table.rows * (2 * table.dims.size() + 4);
+}
 
 void startReader(TableReader &in, const DiskTable &table,
                  const std::vector<int> &wanted, bool wantMeasures) {
@@ -397,7 +468,7 @@ void startReader(TableReader &in, const DiskTable &table,
         }
         in.place.push_back((int)k);
     }
-    in.cells.resize(table.blockRows * wanted.size());
+    in.column.resize(wanted.size());
     if (wantMeasures) {
         in.measures.resize(table.blockRows);
     }
@@ -405,6 +476,28 @@ void startReader(TableReader &in, const DiskTable &table,
     if (in.file < 0) {
         perror(table.file.c_str());
         stopProgram();
+    }
+    if (useMmap && table.rows > 0) {
+        void *map = mmap(NULL, fileBytes(table), PROT_READ, MAP_PRIVATE, in.file, 0);
+        if (map == MAP_FAILED) {
+            perror("mmap");
+            stopProgram();
+        }
+        in.map = (char *)map;
+        // We read from the start to the end, so Linux can fetch the next part early.
+        madvise(map, fileBytes(table), MADV_SEQUENTIAL);
+    } else {
+        in.cells.resize(table.blockRows * wanted.size());
+    }
+}
+
+void closeReader(TableReader &in) {
+    if (in.map != NULL) {
+        munmap(in.map, fileBytes(*in.table));
+    }
+    close(in.file);
+    if (coldFiles) {
+        dropFromCache(*in.table);    // the next read must use the disk again
     }
 }
 
@@ -430,20 +523,29 @@ void readAt(int file, void *to, size_t bytes, int64_t offset) {
 bool readBlock(TableReader &in) {
     const DiskTable &t = *in.table;
     if (in.rowsBefore == t.rows) {
-        close(in.file);
+        closeReader(in);
         return false;
     }
     int64_t blockStart = in.rowsBefore * (int64_t)(2 * t.dims.size() + 4);
     uint32_t blockRows = (uint32_t)std::min((int64_t)t.blockRows, t.rows - in.rowsBefore);
     in.n = (blockRows + in.part - 1) / in.part;      // rounded up
-    if (in.wantMeasures) {
+    if (in.wantMeasures && in.map != NULL) {
+        // Copied also with mmap: an int's address must be a multiple of 4, and in
+        // the file it may not be.
+        memcpy(in.measures.data(), in.map + blockStart, 4 * (size_t)in.n);
+    } else if (in.wantMeasures) {
         readAt(in.file, in.measures.data(), 4 * (size_t)in.n, blockStart);
     }
     for (size_t k = 0; k < in.wanted.size(); k++) {
         // Before this column there are 4 bytes per row of measures and 2 bytes
         // per row for every column in front of it.
         int64_t offset = blockStart + (int64_t)blockRows * (4 + 2 * in.place[k]);
-        readAt(in.file, &in.cells[k * t.blockRows], 2 * (size_t)in.n, offset);
+        if (in.map != NULL) {
+            in.column[k] = (const uint16_t *)(in.map + offset);
+        } else {
+            readAt(in.file, &in.cells[k * t.blockRows], 2 * (size_t)in.n, offset);
+            in.column[k] = &in.cells[k * t.blockRows];
+        }
     }
     in.rowsBefore += blockRows;
     return true;
@@ -694,6 +796,60 @@ inline uint16_t valueOf(const Table &t, uint32_t row, int d) {
     return t.cells[(size_t)row * t.width + t.column[d]];
 }
 
+// Copies the values of dimension d in n rows to "values". With -batch on,
+// countingSort reads BATCH rows at a time with this, and counts them afterwards.
+//
+// Why: the rows of a group are spread over the table, so most reads must wait for
+// the main memory. A processor can wait for many reads at once, but some computers
+// have a security setting (against "Speculative Store Bypass") with which no read
+// may start while the address of an earlier write is unknown. In "count[value]++"
+// the address depends on the value we are waiting for, so each read waits for the
+// one before it. Here we write to values[0], values[1], ..., which are known.
+void readValues(const Table &t, const uint32_t *rows, uint32_t n, int d, uint16_t *values) {
+    const uint16_t *column = t.cells.data() + t.column[d];
+    size_t width = t.width;
+    for (uint32_t i = 0; i < n; i++) {
+        values[i] = column[rows[i] * width];
+    }
+}
+
+// Step 1 of countingSort with -batch on.
+void countInBatches(Worker &w, const Table &t, const uint32_t *rows, uint32_t n, int d) {
+    uint16_t values[BATCH];
+    uint32_t tuples[BATCH];              // only for a collapsed table
+    for (uint32_t k = 0; k < n; k += BATCH) {
+        uint32_t size = std::min(n - k, BATCH);
+        readValues(t, rows + k, size, d, values);
+        for (uint32_t i = 0; i < size; i++) {
+            w.counts[d][values[i]]++;
+        }
+        if (t.collapsed) {
+            for (uint32_t i = 0; i < size; i++) {
+                tuples[i] = t.counts[rows[k + i]];
+            }
+            for (uint32_t i = 0; i < size; i++) {
+                w.tuples[d][values[i]] += tuples[i];
+            }
+        }
+    }
+}
+
+// Step 4 of countingSort with -batch on.
+void placeInBatches(Worker &w, const Table &t, const uint32_t *rows, uint32_t n, int d) {
+    uint16_t values[BATCH];
+    uint32_t *temp = w.temp;
+    uint32_t *position = w.position.data();
+    for (uint32_t k = 0; k < n; k += BATCH) {
+        uint32_t size = std::min(n - k, BATCH);
+        readValues(t, rows + k, size, d, values);
+        for (uint32_t i = 0; i < size; i++) {
+            uint32_t to = position[values[i]];
+            position[values[i]] = to + 1;
+            temp[to] = rows[k + i];
+        }
+    }
+}
+
 // CountingSort (Figure 5, line 6). Sorts the n row numbers by dimension d and
 // leaves the size of each partition in w.counts[d]. In a collapsed table the size
 // is not what we compare with minsup, so w.tuples[d] gets the real count.
@@ -703,40 +859,57 @@ bool countingSort(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int d) 
 
     // 1. Count how many rows have each value.
     std::fill(count.begin(), count.end(), 0);
-    for (uint32_t i = 0; i < n; i++) {
-        count[valueOf(t, rows[i], d)]++;
-    }
     if (t.collapsed) {
         std::fill(w.tuples[d].begin(), w.tuples[d].end(), 0);
+    }
+    if (batchReads) {
+        countInBatches(w, t, rows, n, d);
+    } else {
         for (uint32_t i = 0; i < n; i++) {
-            w.tuples[d][valueOf(t, rows[i], d)] += t.counts[rows[i]];
+            count[valueOf(t, rows[i], d)]++;
+        }
+        if (t.collapsed) {
+            for (uint32_t i = 0; i < n; i++) {
+                w.tuples[d][valueOf(t, rows[i], d)] += t.counts[rows[i]];
+            }
         }
     }
 
-    // 2. Find where each value's partition starts.
-    const std::vector<uint32_t> &tuples = t.collapsed ? w.tuples[d] : count;
+    // 2. The early stop: look for a partition that reaches minsup. If there is
+    //    none, BUC would skip them all, so there is no reason to move the rows.
+    if (earlyStop) {
+        const std::vector<uint32_t> &tuples = t.collapsed ? w.tuples[d] : count;
+        int v = 0;
+        while (v < card[d] && tuples[v] < minsup) {
+            v++;
+        }
+        if (v == card[d]) {
+            return false;
+        }
+    }
+
+    // 3. Find where each value's partition starts.
     uint32_t start = 0;
-    uint32_t largest = 0;
     for (int v = 0; v < card[d]; v++) {
         w.position[v] = start;
         start += count[v];
-        largest = std::max(largest, tuples[v]);
-    }
-    if (largest < minsup) {
-        return false;
     }
 
-    // 3. Put each row number in the next free place of its partition. "to" is
+    // 4. Put each row number in the next free place of its partition. "to" is
     //    there so that position[v] is read and written only once per row. This
     //    loop takes a large part of the time, and it is measurably faster so.
     uint32_t *temp = w.temp;
     uint32_t *position = w.position.data();
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t row = rows[i];
-        uint16_t v = valueOf(t, row, d);
-        uint32_t to = position[v];
-        position[v] = to + 1;
-        temp[to] = row;
+    if (batchReads) {
+        placeInBatches(w, t, rows, n, d);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t row = rows[i];
+            uint16_t v = valueOf(t, row, d);
+            uint32_t to = position[v];
+            position[v] = to + 1;
+            temp[to] = row;
+        }
     }
     memcpy(rows, temp, n * sizeof(uint32_t));
     return true;
@@ -747,6 +920,31 @@ void comparisonSort(const Table &t, uint32_t *rows, uint32_t n, int d) {
     std::sort(rows, rows + n, [&t, d](uint32_t a, uint32_t b) {
         return valueOf(t, a, d) < valueOf(t, b, d);
     });
+}
+
+double now() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// Sorts the row numbers by dimension d in one of the two ways. Returns false if
+// countingSort stopped early. With -parts on it also measures the time.
+bool sortRows(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int d, bool compare) {
+    double start = timeParts ? now() : 0;
+    bool sorted = true;
+    if (compare) {
+        comparisonSort(t, rows, n, d);
+    } else {
+        sorted = countingSort(w, t, rows, n, d);
+    }
+    if (timeParts) {
+        w.sortSeconds += now() - start;
+        w.sorts++;
+        w.sortedRows += n;
+        w.stoppedRows += sorted ? 0 : n;
+    }
+    return sorted;
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,9 +1314,9 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
     int d = order[i];
     int newView = view | (1 << d);
 
-    if (n < (uint32_t)card[d] / 4) {
+    if (n < compareBelow[d]) {
         // Few rows: sort by comparing, then find where each value ends.
-        comparisonSort(t, rows, n, d);
+        sortRows(w, t, rows, n, d, true);
         uint32_t k = 0;
         while (k < n) {
             n = shareGroups(w, t, rows, k, n, i, view);
@@ -1134,7 +1332,7 @@ void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
             }
             k += c;                                      // line 14
         }
-    } else if (countingSort(w, t, rows, n, d)) {         // line 6
+    } else if (sortRows(w, t, rows, n, d, false)) {      // line 6
         const std::vector<uint32_t> &tuples = t.collapsed ? w.tuples[d] : w.counts[d];
         uint32_t k = 0;                                  // line 7
         for (int v = 0; v < card[d] && k < n; v++) {     // line 8
@@ -1172,7 +1370,7 @@ void partitionByEach(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
 // The caller has already checked that they stand for at least minsup rows.
 void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int view) {
     // Line 2: one row needs no more partitioning.
-    if (n == 1) {
+    if (n == 1 && oneRowShortcut) {
         for (int i = start; i < D; i++) {
             w.outputRec[order[i]] = valueOf(t, rows[0], order[i]);
         }
@@ -1254,7 +1452,7 @@ Table loadTable(const DiskTable &disk, int start) {
     while (readBlock(in)) {
         memcpy(&t.measures[row], in.measures.data(), 4 * (size_t)in.n);
         for (int k = 0; k < t.width; k++) {
-            const uint16_t *column = &in.cells[(size_t)k * disk.blockRows];
+            const uint16_t *column = in.column[k];
             for (uint32_t r = 0; r < in.n; r++) {
                 t.cells[(row + r) * t.width + k] = column[r];
             }
@@ -1276,10 +1474,10 @@ bool collapseFromDisk(Collapser &c, const DiskTable &disk, int start, int part,
     while (readBlock(in)) {
         for (uint32_t r = 0; r < in.n; r++) {
             for (int k = 0; k < D - start; k++) {
-                values[k] = in.cells[(size_t)k * disk.blockRows + r];
+                values[k] = in.column[k][r];
             }
             if (!collapseRow(c, values, 1, in.measures[r])) {
-                close(in.file);
+                closeReader(in);
                 return false;
             }
         }
@@ -1339,7 +1537,7 @@ std::vector<Piece> splitTable(const DiskTable &disk, int i) {
     startReader(counter, disk, {d}, false);
     while (readBlock(counter)) {
         for (uint32_t r = 0; r < counter.n; r++) {
-            count[counter.cells[r]]++;
+            count[counter.column[0][r]]++;
         }
     }
 
@@ -1386,12 +1584,12 @@ std::vector<Piece> splitTable(const DiskTable &disk, int i) {
     std::vector<uint16_t> row(dims.size());
     while (readBlock(in)) {
         for (uint32_t r = 0; r < in.n; r++) {
-            int p = pieceOf[in.cells[r]];
+            int p = pieceOf[in.column[0][r]];
             if (p == -1) {
                 continue;
             }
             for (size_t k = 0; k < dims.size(); k++) {
-                row[k] = in.cells[k * disk.blockRows + r];
+                row[k] = in.column[k][r];
             }
             addRow(out[p], pieces[p].tooBig ? &row[1] : &row[0], in.measures[r]);
         }
@@ -1412,8 +1610,8 @@ void aggregateLastDimension(Worker &w, const DiskTable &disk, int view) {
     startReader(in, disk, {d}, true);
     while (readBlock(in)) {
         for (uint32_t r = 0; r < in.n; r++) {
-            count[in.cells[r]]++;
-            sum[in.cells[r]] += in.measures[r];
+            count[in.column[0][r]]++;
+            sum[in.column[0][r]] += in.measures[r];
         }
     }
     for (int v = 0; v < card[d]; v++) {
@@ -1491,14 +1689,34 @@ void splitAndAddTasks(Worker &w, const DiskTable &disk, int i, int view) {
 // The program
 // ---------------------------------------------------------------------------
 
-// Decides the order of the dimensions: largest cardinality first.
+// Decides the order of the dimensions: largest cardinality first, unless -order
+// says something else.
 void chooseOrder() {
     for (int d = 0; d < D; d++) {
         order.push_back(d);
     }
-    std::stable_sort(order.begin(), order.end(), [](int a, int b) {
-        return card[a] > card[b];
-    });
+    if (orderMode == LARGEST) {
+        std::stable_sort(order.begin(), order.end(), [](int a, int b) {
+            return card[a] > card[b];
+        });
+    } else if (orderMode == SMALLEST) {
+        std::stable_sort(order.begin(), order.end(), [](int a, int b) {
+            return card[a] < card[b];
+        });
+    }
+}
+
+// Decides for each dimension with how many rows we start sorting by comparing.
+void chooseSorts() {
+    for (int d = 0; d < D; d++) {
+        if (alwaysCount) {
+            compareBelow.push_back(0);               // no n is below 0
+        } else if (alwaysCompare) {
+            compareBelow.push_back(UINT32_MAX);      // every n is below this
+        } else {
+            compareBelow.push_back((uint32_t)(card[d] / sortSwitch));
+        }
+    }
 }
 
 // Gives a worker the memory it needs, except for the rows.
@@ -1553,6 +1771,13 @@ void flushAll(Worker &w) {
 
 std::atomic<long long> totalWritten{0};      // result tuples of all threads
 
+// The sums of all threads for -parts.
+std::mutex partsLock;                        // protects the next four
+double totalSortSeconds = 0;
+long long totalSorts = 0;
+long long totalSortedRows = 0;
+long long totalStoppedRows = 0;
+
 // What each thread runs, from its start to its end.
 void runThread() {
     Worker w;
@@ -1564,6 +1789,11 @@ void runThread() {
     }
     flushAll(w);
     totalWritten += w.written;
+    std::lock_guard<std::mutex> guard(partsLock);
+    totalSortSeconds += w.sortSeconds;
+    totalSorts += w.sorts;
+    totalSortedRows += w.sortedRows;
+    totalStoppedRows += w.stoppedRows;
 }
 
 // Writes the tuple of "none" and adds the first tasks. The threads have not
@@ -1594,29 +1824,66 @@ void addFirstTasks(bool fits, std::shared_ptr<const Table> table, const DiskTabl
     totalWritten += w.written;
 }
 
-double now() {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec / 1e9;
+// Reads one option, for example "-stop off". Returns false if there is no such
+// option or if the value is wrong.
+bool readOption(const std::string &name, const std::string &value) {
+    int number = atoi(value.c_str());        // 0 if it is not a number
+    if (name == "-t") {
+        numThreads = number;                 // main checks it
+        return true;
+    }
+    if (name == "-c") {
+        collapseMode = value == "never" ? NEVER : value == "always" ? ALWAYS : AUTO;
+        return value == "never" || value == "auto" || value == "always";
+    }
+    if (name == "-sort") {
+        alwaysCount = (value == "counting");
+        alwaysCompare = (value == "comparison");
+        sortSwitch = number >= 1 ? number : 4;
+        return alwaysCount || alwaysCompare || value == "mix" || number >= 1;
+    }
+    if (name == "-order") {
+        orderMode = value == "smallest" ? SMALLEST : value == "file" ? FILE_ORDER : LARGEST;
+        return value == "largest" || value == "smallest" || value == "file";
+    }
+    if (name == "-buffer") {
+        maxBuffer = number;
+        return number >= 1;
+    }
+    if (name == "-read") {
+        useMmap = (value == "mmap");
+        return value == "plain" || value == "mmap";
+    }
+    // The others are on or off.
+    bool on = (value == "on");
+    if (name == "-stop") {
+        earlyStop = on;
+    } else if (name == "-one") {
+        oneRowShortcut = on;
+    } else if (name == "-batch") {
+        batchReads = on;
+    } else if (name == "-parts") {
+        timeParts = on;
+    } else if (name == "-cold") {
+        coldFiles = on;
+    } else {
+        return false;
+    }
+    return value == "on" || value == "off";
 }
 
+// sorts.cpp includes this whole file to time the same two sorts, and has its own main.
+#ifndef WITHOUT_MAIN
 int main(int argc, char **argv) {
     const char *program = argv[0];
     numThreads = DEFAULT_THREADS;
     if (numThreads == 0) {
         numThreads = std::max(1, (int)std::thread::hardware_concurrency());
     }
-    while (argc >= 3 && (strcmp(argv[1], "-t") == 0 || strcmp(argv[1], "-c") == 0)) {
-        if (strcmp(argv[1], "-t") == 0) {
-            numThreads = atoi(argv[2]);
-        } else if (strcmp(argv[2], "never") == 0) {
-            collapseMode = NEVER;
-        } else if (strcmp(argv[2], "auto") == 0) {
-            collapseMode = AUTO;
-        } else if (strcmp(argv[2], "always") == 0) {
-            collapseMode = ALWAYS;
-        } else {
-            fprintf(stderr, "Error: -c must be never, auto or always\n");
+    // Options come in pairs, a name and a value. "-" alone is an output folder.
+    while (argc >= 3 && argv[1][0] == '-' && argv[1][1] != '\0') {
+        if (!readOption(argv[1], argv[2])) {
+            fprintf(stderr, "Error: unknown option or value: %s %s\n", argv[1], argv[2]);
             return 1;
         }
         argc -= 2;               // skip these two, so the rest start at argv[1]
@@ -1626,6 +1893,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s [-t threads] [-c never|auto|always] "
                 "factfile minsup outdir [memoryMB] [maxRows]\n", program);
         fprintf(stderr, "Use - as outdir to count the results only\n");
+        fprintf(stderr, "The switches for timing are explained at the top of buc.cpp\n");
         return 1;
     }
     if (numThreads < 1 || numThreads > 1024) {
@@ -1664,6 +1932,7 @@ int main(int argc, char **argv) {
         createFiles();
     }
     chooseOrder();
+    chooseSorts();
     long long N = fits ? (long long)table->measures.size() : disk.rows;
     if (fits) {
         sharedTableBytes = N * (2 * D + 4);
@@ -1710,5 +1979,10 @@ int main(int argc, char **argv) {
         printf("duplicates collapsed %d times: %lld rows became %lld\n", collapses.load(),
                (long long)rowsBeforeCollapse, (long long)rowsAfterCollapse);
     }
+    if (timeParts) {
+        printf("partitioning %.3f s: %lld sorts of %lld rows, %lld rows not moved\n",
+               totalSortSeconds, totalSorts, totalSortedRows, totalStoppedRows);
+    }
     return 0;
 }
+#endif

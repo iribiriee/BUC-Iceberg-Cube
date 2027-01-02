@@ -1,14 +1,24 @@
-// buc.cpp - computes the iceberg cube in memory with the BUC algorithm.
+// buc_in_memory.cpp - computes the iceberg cube with the BUC algorithm. The fact
+// table must fit in memory.
 //
-// Usage: ./buc factfile minsup outdir
-//        ./buc factfile minsup -        (count the results, write no files)
+// Usage: ./buc_in_memory factfile minsup outdir
+//        ./buc_in_memory factfile minsup -     (count the results, write no files)
 //
 // Output: one binary file per view in outdir (none, A, B, AB, ...).
 // Each record is: the view's dimension values (2 bytes each, in letter order),
 // then the count (4 bytes), then the sum (8 bytes). ./printview shows it as text.
 //
 // "Figure 5" in the comments is the algorithm in the paper
-// (Beyer and Ramakrishnan, SIGMOD 1999).
+// (Beyer and Ramakrishnan, SIGMOD 1999). Numbers like 5.3 are its sections.
+//
+// The optimizations, and where each one comes from:
+//   - minimum support pruning       paper, Figure 5 line 10    partitionAndRecurse
+//   - one row: write and stop       paper, Figure 5 line 2     buc
+//   - CountingSort, and a comparison sort when rows < cardinality / 4
+//                                   paper, 5.3                 partitionAndRecurse
+//   - largest cardinality first     paper, 5.3.1               chooseOrder
+//   - collect results in buffers    the assignment             writeRecord
+//   - stop CountingSort early       our own idea               countingSort
 
 #include <algorithm>
 #include <cerrno>
@@ -22,21 +32,25 @@
 #include <time.h>
 #include <vector>
 
-const int BUFFER_SIZE = 16 * 1024;   // bytes collected per view before writing
+const int MAX_VALUE = 10000;     // the assignment allows 10000 values per dimension
 
 // ---------------------------------------------------------------------------
 // Shared data. It is filled in before BUC starts and only read after that.
 // Dimensions are always numbered by their letter: 0 = A, 1 = B, 2 = C, ...
 // ---------------------------------------------------------------------------
 int D;                           // number of dimensions
-uint32_t N;                      // number of rows
-std::vector<uint16_t> cells;     // dimension d of row r is cells[r * D + d]
-std::vector<int> measures;       // the measure of row r is measures[r]
 std::vector<int> card;           // values of dimension d are 0 to card[d] - 1
 std::vector<int> order;          // order[0] is the dimension BUC uses first
-uint32_t minsup;
+uint32_t minsup;               
 bool writeFiles;                 // false when outdir is "-"
 std::string outDir;
+int bufferSize = 16 * 1024;      // bytes collected per view before writing
+
+// The fact table.
+struct Table {
+    std::vector<uint16_t> cells;     // dimension d of row r is cells[r * D + d]
+    std::vector<int> measures;       // the measure of row r is measures[r]
+};
 
 // ---------------------------------------------------------------------------
 // Data that changes while BUC runs. It is in a struct, and not global, so that
@@ -113,8 +127,8 @@ void badInput(const char *fileName, const char *problem) {
     exit(1);
 }
 
-// Fills D, N, cells, measures and card.
-void readTable(const char *fileName) {
+// Reads the fact table into t. Fills D and card too.
+void readTable(const char *fileName, Table &t) {
     FILE *in = fopen(fileName, "r");
     if (in == NULL) {
         perror(fileName);
@@ -131,14 +145,14 @@ void readTable(const char *fileName) {
     int field = 0;               // which field of the row comes next
     while ((result = readInt(in, x)) == 1) {
         if (field < D) {
-            if (x < 0 || x > 65535) {
-                badInput(fileName, "dimension values must be 0 to 65535");
+            if (x < 0 || x > MAX_VALUE) {
+                badInput(fileName, "dimension values must be 0 to 10000");
             }
-            cells.push_back((uint16_t)x);
+            t.cells.push_back((uint16_t)x);
             card[field] = std::max(card[field], x + 1);
             field++;
         } else {
-            measures.push_back(x);
+            t.measures.push_back(x);
             field = 0;
         }
     }
@@ -146,10 +160,9 @@ void readTable(const char *fileName) {
         badInput(fileName, "bad value or incomplete row");
     }
     fclose(in);
-    if (measures.size() > UINT32_MAX) {
+    if (t.measures.size() > UINT32_MAX) {
         badInput(fileName, "too many rows");
     }
-    N = (uint32_t)measures.size();
 }
 
 // ---------------------------------------------------------------------------
@@ -211,10 +224,10 @@ void writeRecord(Worker &w, int view, uint32_t count, int64_t sum) {
     }
     Buffer &b = w.buffers[view];
     if (b.bytes.empty()) {
-        b.bytes.resize(BUFFER_SIZE);
+        b.bytes.resize(bufferSize);
     }
     int largestRecord = 2 * D + 4 + 8;
-    if (b.used + largestRecord > BUFFER_SIZE) {
+    if (b.used + largestRecord > bufferSize) {
         flushBuffer(view, b);
     }
 
@@ -235,20 +248,21 @@ void writeRecord(Worker &w, int view, uint32_t count, int64_t sum) {
 // ---------------------------------------------------------------------------
 
 // The value of dimension d in a row.
-inline uint16_t valueOf(uint32_t row, int d) {
-    return cells[(size_t)row * D + d];
+inline uint16_t valueOf(const Table &t, uint32_t row, int d) {
+    return t.cells[(size_t)row * D + d];
 }
 
 // CountingSort (Figure 5, line 6). Sorts the n row numbers by dimension d and
 // leaves the size of each partition in w.counts[d].
-// Returns false, without sorting, if every partition is smaller than minsup.
-bool countingSort(Worker &w, uint32_t *rows, uint32_t n, int d) {
+// Our own idea, not in the paper: if every partition is smaller than minsup they
+// will all be pruned, so it returns false without moving any row.
+bool countingSort(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int d) {
     std::vector<uint32_t> &count = w.counts[d];
 
     // 1. Count how many rows have each value.
     std::fill(count.begin(), count.end(), 0);
     for (uint32_t i = 0; i < n; i++) {
-        count[valueOf(rows[i], d)]++;
+        count[valueOf(t, rows[i], d)]++;
     }
 
     // 2. Find where each value's partition starts.
@@ -265,7 +279,7 @@ bool countingSort(Worker &w, uint32_t *rows, uint32_t n, int d) {
 
     // 3. Put each row number in the next free place of its partition.
     for (uint32_t i = 0; i < n; i++) {
-        uint16_t v = valueOf(rows[i], d);
+        uint16_t v = valueOf(t, rows[i], d);
         w.temp[w.position[v]] = rows[i];
         w.position[v]++;
     }
@@ -274,9 +288,9 @@ bool countingSort(Worker &w, uint32_t *rows, uint32_t n, int d) {
 }
 
 // Sorts the n row numbers by dimension d by comparing values. For few rows.
-void comparisonSort(uint32_t *rows, uint32_t n, int d) {
-    std::sort(rows, rows + n, [d](uint32_t a, uint32_t b) {
-        return valueOf(a, d) < valueOf(b, d);
+void comparisonSort(const Table &t, uint32_t *rows, uint32_t n, int d) {
+    std::sort(rows, rows + n, [&t, d](uint32_t a, uint32_t b) {
+        return valueOf(t, a, d) < valueOf(t, b, d);
     });
 }
 
@@ -294,25 +308,69 @@ void writeAncestors(Worker &w, int64_t sum, int start, int view) {
     }
 }
 
+// buc and partitionAndRecurse call each other, so the compiler must hear about
+// buc before we define it below.
+void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int view);
+
+// The body of Figure 5's loop (lines 5 to 14), for the one dimension order[i]:
+// partitions the rows by it and calls buc for each value that reaches minsup.
+void partitionAndRecurse(Worker &w, const Table &t, uint32_t *rows, uint32_t n,
+                         int i, int view) {
+    int d = order[i];
+    int newView = view | (1 << d);
+
+    if (n < (uint32_t)card[d] / 4) {
+        // Few rows (the paper's 1/4 rule): sort by comparing. This does not count
+        // the values, so we must find where each one ends.
+        comparisonSort(t, rows, n, d);
+        uint32_t k = 0;
+        while (k < n) {
+            uint16_t v = valueOf(t, rows[k], d);
+            uint32_t c = 1;
+            while (k + c < n && valueOf(t, rows[k + c], d) == v) {
+                c++;
+            }
+            if (c >= minsup) {                           // line 10
+                w.outputRec[d] = v;                      // line 11
+                buc(w, t, rows + k, c, i + 1, newView);  // line 12
+            }
+            k += c;                                      // line 14
+        }
+    } else if (countingSort(w, t, rows, n, d)) {         // line 6
+        uint32_t k = 0;                                  // line 7
+        for (int v = 0; v < card[d]; v++) {              // line 8
+            uint32_t c = w.counts[d][v];                 // line 9
+            if (c > 0 && c >= minsup) {                  // line 10: the pruning
+                w.outputRec[d] = (uint16_t)v;            // line 11
+                buc(w, t, rows + k, c, i + 1, newView);  // line 12
+            }
+            k += c;                                      // line 14
+        }
+    }
+    // Line 16 (back to ALL) is not needed: newView is used only in here, and
+    // the caller's "view" still does not contain d.
+}
+
 // BottomUpCube (Figure 5).
+//   t         the table that the row numbers refer to
 //   rows, n   the partition: n row numbers
 //   start     which position of order[] to continue from ("dim" in the paper)
 //   view      bitmask of the dimensions that are fixed in this partition
 // The caller has already checked that n >= minsup.
-void buc(Worker &w, uint32_t *rows, uint32_t n, int start, int view) {
+void buc(Worker &w, const Table &t, uint32_t *rows, uint32_t n, int start, int view) {
     // Line 2: one row needs no more partitioning.
     if (n == 1) {
         for (int i = start; i < D; i++) {
-            w.outputRec[order[i]] = valueOf(rows[0], order[i]);
+            w.outputRec[order[i]] = valueOf(t, rows[0], order[i]);
         }
-        writeAncestors(w, measures[rows[0]], start, view);
+        writeAncestors(w, t.measures[rows[0]], start, view);
         return;
     }
 
     // Line 1: aggregate. The count is n, so only the sum needs a loop.
     int64_t sum = 0;
     for (uint32_t i = 0; i < n; i++) {
-        sum += measures[rows[i]];
+        sum += t.measures[rows[i]];
     }
 
     // Line 3: write the result tuple.
@@ -320,39 +378,17 @@ void buc(Worker &w, uint32_t *rows, uint32_t n, int start, int view) {
 
     // Line 4: add each remaining dimension in turn.
     for (int i = start; i < D; i++) {
-        int d = order[i];
-        int newView = view | (1 << d);
-
-        if (n < (uint32_t)card[d] / 4) {
-            // Few rows: sort by comparing, then find where each value ends.
-            comparisonSort(rows, n, d);
-            uint32_t k = 0;
-            while (k < n) {
-                uint16_t v = valueOf(rows[k], d);
-                uint32_t c = 1;
-                while (k + c < n && valueOf(rows[k + c], d) == v) {
-                    c++;
-                }
-                if (c >= minsup) {                        // line 10
-                    w.outputRec[d] = v;                   // line 11
-                    buc(w, rows + k, c, i + 1, newView);  // line 12
-                }
-                k += c;                                   // line 14
-            }
-        } else if (countingSort(w, rows, n, d)) {         // line 6
-            uint32_t k = 0;                               // line 7
-            for (int v = 0; v < card[d]; v++) {           // line 8
-                uint32_t c = w.counts[d][v];              // line 9
-                if (c > 0 && c >= minsup) {               // line 10: the pruning
-                    w.outputRec[d] = (uint16_t)v;         // line 11
-                    buc(w, rows + k, c, i + 1, newView);  // line 12
-                }
-                k += c;                                   // line 14
-            }
-        }
-        // Line 16 (back to ALL) is not needed: newView is used only inside the
-        // loop, and "view" still does not contain d.
+        partitionAndRecurse(w, t, rows, n, i, view);
     }
+}
+
+// The first partition is a whole table: row numbers 0, 1, ..., n - 1.
+std::vector<uint32_t> allRows(int64_t n) {
+    std::vector<uint32_t> rows(n);
+    for (int64_t r = 0; r < n; r++) {
+        rows[r] = (uint32_t)r;
+    }
+    return rows;
 }
 
 // Decides the order of the dimensions: largest cardinality first.
@@ -365,7 +401,7 @@ void chooseOrder() {
     });
 }
 
-// Gives a worker the memory it needs.
+// Gives a worker the memory it needs, except for w.temp.
 void prepareWorker(Worker &w) {
     w.outputRec.resize(D);
     w.counts.resize(D);
@@ -373,7 +409,6 @@ void prepareWorker(Worker &w) {
         w.counts[d].resize(card[d]);
     }
     w.position.resize(*std::max_element(card.begin(), card.end()));
-    w.temp.resize(N);
     if (writeFiles) {
         w.buffers.resize(1 << D);
     }
@@ -401,7 +436,8 @@ int main(int argc, char **argv) {
     writeFiles = (outDir != "-");
 
     double t0 = now();
-    readTable(argv[1]);
+    Table table;
+    readTable(argv[1], table);
     double t1 = now();
 
     if (writeFiles) {
@@ -411,15 +447,12 @@ int main(int argc, char **argv) {
     Worker w;
     prepareWorker(w);
 
-    // The first partition is the whole table: row numbers 0, 1, ..., N - 1.
-    std::vector<uint32_t> rows(N);
-    for (uint32_t r = 0; r < N; r++) {
-        rows[r] = r;
-    }
-
+    uint32_t N = (uint32_t)table.measures.size();
     // Figure 5 writes "none" without checking minsup. This is the check.
     if (N >= minsup) {
-        buc(w, rows.data(), N, 0, 0);
+        std::vector<uint32_t> rows = allRows(N);
+        w.temp.resize(N);
+        buc(w, table, rows.data(), N, 0, 0);
     }
 
     // Write what is left in the buffers.
